@@ -1,0 +1,60 @@
+.harbor-path { background: transparent; border-radius: 8px; padding: 2px 5px; }
+.harbor-path button { padding: 3px 8px; min-height: 24px; min-width: 20px; }
+.harbor-path button.current { font-weight: 600; }
+.harbor-path image.separator { opacity: .46; }
+.harbor-status { padding: 6px 16px; font-size: .9em; line-height: 1.35; }
+.harbor-sidebar-title { font-weight: 600; font-size: 1em; }
+.harbor-files { padding: 8px; }
+gridview.harbor-files > child { border-radius: 12px; }
+columnview.harbor-files > listview > row:selected,
+columnview.harbor-files > listview > row:hover { border-radius: 8px; }
+list.navigation-sidebar > row { border-radius: 8px; }
+columnview.harbor-files .file-detail { font-feature-settings: "tnum"; font-size: .94em; }
+columnview.harbor-files .file-type { font-size: .9em; }
+.navigation-sidebar progressbar trough, .navigation-sidebar progressbar progress {
+    min-height: 4px;
+}
+.harbor-inspector { background-color: var(--window-bg-color); }
+.inspector-header { padding: 9px 14px; }
+.inspector-header button { min-width: 24px; min-height: 24px; padding: 4px; }
+.inspector-content { padding: 4px 22px 22px; }
+.inspector-stage {
+    background-color: alpha(currentColor,.045);
+    border-radius: 12px;
+}
+.inspector-stage textview { font-size: .88em; }
+.harbor-swatch { min-width: 20px; min-height: 0; padding: 0; border-radius: 7px; }
+.harbor-swatch:hover { outline: 2px solid var(--accent-color); outline-offset: 1px; }
+
+/* Only state colours change on recycled rows. Keep their geometry stable,
+   and let GTK disable transitions with the desktop animation preference. */
+gridview.harbor-files > child,
+columnview.harbor-files > listview > row,
+list.navigation-sidebar > row {
+    transition: background-color 115ms ease-out, box-shadow 115ms ease-out;
+}
+
+gridview.harbor-files > child:hover:not(:selected),
+columnview.harbor-files > listview > row:hover:not(:selected) {
+    background-color: alpha(currentColor, .055);
+}
+
+headerbar button.flat,
+headerbar .linked button,
+.harbor-path button,
+.harbor-inspector button,
+.navigation-sidebar button {
+    transition: background-color 105ms ease-out, box-shadow 105ms ease-out;
+}
+
+.harbor-files > child:active,
+columnview.harbor-files > listview > row:active,
+list.navigation-sidebar > row:active,
+headerbar button:active,
+.harbor-inspector button:active {
+    transition-duration: 55ms;
+}
+
+/* Match Horizon while retaining native focus, high contrast and title actions. */
+headerbar { min-height: 42px; padding-top: 1px; padding-bottom: 1px; }
+headerbar windowcontrols button { min-width: 30px; min-height: 32px; padding: 0; }

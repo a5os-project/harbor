@@ -1,0 +1,11 @@
+window {
+    --file-selection: alpha(var(--a5os-tint, var(--accent-bg-color)), .14);
+    --file-hover: alpha(var(--a5os-tint, var(--accent-bg-color)), .21);
+    --window-bg-color: #17171f;
+    --window-fg-color: #f7f7fa;
+    --view-bg-color: #17171f;
+    --sidebar-bg-color: #1e1e27;
+    --card-bg-color: #24242e;
+    --dialog-bg-color: #24242e;
+    --popover-bg-color: #24242e;
+}

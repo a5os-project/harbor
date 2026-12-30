@@ -1,0 +1,17 @@
+[Desktop Entry]
+Type=Application
+Name=Files
+GenericName=File Manager
+Comment=Browse, organize and preview files
+Exec=harbor %U
+Icon=io.github.andershfranzen.Harbor
+Terminal=false
+StartupNotify=true
+Categories=System;FileTools;FileManager;GTK;
+MimeType=inode/directory;application/zip;application/x-7z-compressed;application/vnd.rar;application/x-tar;application/x-compressed-tar;application/x-bzip2-compressed-tar;application/x-xz-compressed-tar;application/x-zstd-compressed-tar;application/x-lzip-compressed-tar;application/x-lz4-compressed-tar;application/x-lzma-compressed-tar;application/x-tarz;
+Keywords=Files;Folders;Explorer;Search;Archives;Extract;File Manager;A5OS;
+Actions=NewWindow;
+
+[Desktop Action NewWindow]
+Name=New Window
+Exec=harbor --new-window

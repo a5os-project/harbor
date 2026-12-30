@@ -1,0 +1,67 @@
+window {
+    --file-selection: alpha(var(--a5os-tint, var(--accent-bg-color)), .18);
+    --file-hover: alpha(var(--a5os-tint, var(--accent-bg-color)), .25);
+    --file-focus: var(--accent-color);
+    --file-ink: var(--accent-fg-color);
+    --window-bg-color: #f7f7fa;
+    --window-fg-color: #24242e;
+    --view-bg-color: #fff;
+    --view-fg-color: var(--window-fg-color);
+    --sidebar-bg-color: #efeff3;
+    --sidebar-fg-color: var(--window-fg-color);
+    --popover-bg-color: white;
+    --dialog-bg-color: white;
+    --headerbar-bg-color: var(--window-bg-color);
+    --headerbar-fg-color: var(--window-fg-color);
+}
+headerbar windowcontrols button:not(:hover):not(:active) > image {
+    background: transparent;
+}
+window.harbor-chooser headerbar button.suggested-action,
+dialog.alert .response-area button.suggested-action {
+    --accent-bg-color: var(--a5os-tint, var(--file-focus));
+    --accent-fg-color: var(--file-ink);
+}
+
+list.navigation-sidebar > row:not(:selected):not(:hover) .place-icon {
+    opacity: .68;
+}
+list.navigation-sidebar > row:selected {
+    font-weight: 600;
+    color: var(--sidebar-fg-color);
+}
+list.navigation-sidebar > row:selected .place-icon { color: var(--file-focus); }
+columnview.harbor-files > listview > row:selected,
+gridview.harbor-files > child:selected {
+    color: var(--view-fg-color);
+}
+list.navigation-sidebar > row:selected,
+columnview.harbor-files > listview > row:selected,
+gridview.harbor-files > child:selected {
+    background-color: var(--file-selection);
+}
+list.navigation-sidebar > row:selected:hover,
+columnview.harbor-files > listview > row:selected:hover,
+gridview.harbor-files > child:selected:hover {
+    background-color: var(--file-hover);
+}
+list.navigation-sidebar > row:focus-visible,
+columnview.harbor-files > listview > row:focus-visible,
+gridview.harbor-files > child:focus-visible {
+    outline: 1px solid var(--file-focus);
+    outline-offset: -1px;
+}
+columnview.harbor-files > header > button > box {
+    color: alpha(var(--view-fg-color), .65);
+    font-weight: 500;
+}
+columnview.harbor-files > header > button:hover > box {
+    color: var(--view-fg-color);
+}
+columnview.harbor-files .file-detail { color: alpha(currentColor, .73); }
+columnview.harbor-files .file-type { color: alpha(currentColor, .66); }
+
+.harbor-empty clamp > box { border-spacing: 8px; }
+.harbor-empty image { -gtk-icon-size: 104px; }
+.harbor-empty .title { font-size: 1.24em; font-weight: 600; }
+.harbor-empty .description { color: alpha(var(--view-fg-color), .70); }
