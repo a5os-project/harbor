@@ -23,7 +23,9 @@ use conflict::Decision;
 mod history;
 mod jobs;
 mod libarchive;
+pub(crate) use libarchive::browse;
 mod progress;
+mod transfers;
 
 pub fn can_extract(name: &str) -> bool {
     archive::suffix(name).is_some()
@@ -69,6 +71,7 @@ const GNOME: &str = "x-special/gnome-copied-files";
 const URIS: &str = "text/uri-list";
 const NOFOLLOW: QueryFlags = QueryFlags::NOFOLLOW_SYMLINKS;
 type Moves = Vec<Step>;
+type Targets = std::collections::HashMap<glib::GString, File>;
 
 /// History records the actual item, not just its name. Never act on a
 /// replacement that happens to occupy an old path.
@@ -192,10 +195,18 @@ enum Conflict {
 
 #[derive(Clone)]
 pub struct Ops(Rc<State>);
-type Done = Box<dyn Fn(Vec<File>, Vec<(File, File)>)>;
+#[derive(Default)]
+pub struct Changes {
+    pub created: Vec<File>,
+    pub removed: Vec<File>,
+    pub renamed: Vec<(File, File)>,
+}
+
+type Done = Box<dyn Fn(Changes)>;
 struct State {
     parent: glib::WeakRef<gtk::Window>,
     done: Done,
+    settings: crate::state::Config,
     session: Rc<jobs::Session>,
     shelf: progress::Shelf,
 }
@@ -210,7 +221,9 @@ struct Job {
     cancel: Cancellable,
     notices: mpsc::Sender<Notice>,
     tracker: progress::Tracker,
-    created: Vec<File>,
+    changes: Changes,
+    journal: Option<tempfile::NamedTempFile>,
+    targets: Targets,
     moves: Moves,
     skipped: bool,
     choices: Vec<(Conflict, Decision)>,
@@ -222,11 +235,13 @@ struct Job {
 impl Ops {
     pub fn new(
         parent: &gtk::Window,
-        done: impl Fn(Vec<File>, Vec<(File, File)>) + 'static,
+        settings: crate::state::Config,
+        done: impl Fn(Changes) + 'static,
     ) -> Self {
         Self(Rc::new(State {
             parent: parent.downgrade(),
             done: Box::new(done),
+            settings,
             session: jobs::Session::shared(),
             shelf: progress::Shelf::new(),
         }))
@@ -271,14 +286,56 @@ impl Ops {
         &self,
         parent: &gtk::Window,
         action: &str,
-        mut files: Vec<File>,
+        files: Vec<File>,
         dir: File,
     ) -> Result<()> {
+        self.execute_request(parent, action, files, dir, Targets::new())
+            .await
+            .map(|_| ())
+    }
+
+    /// One queue slot and history entry for the entire reviewed comparison.
+    pub(crate) async fn transfer_batch(
+        &self,
+        parent: &gtk::Window,
+        groups: Vec<(File, Vec<File>)>,
+        root: File,
+    ) -> Result<bool> {
+        let ops = self.clone();
+        let parent = parent.clone();
+        glib::spawn_future_local(async move {
+            let mut targets = Targets::new();
+            let mut files = vec![];
+            for (dest, sources) in groups {
+                ensure!(
+                    dest.equal(&root) || dest.has_prefix(&root),
+                    "Unexpected comparison destination."
+                );
+                for source in sources {
+                    targets.insert(source.uri(), dest.clone());
+                    files.push(source);
+                }
+            }
+            ops.execute_request(&parent, "compare", files, root, targets)
+                .await
+        })
+        .await
+        .map_err(|error| anyhow!("The copy stopped unexpectedly: {error}"))?
+    }
+
+    async fn execute_request(
+        &self,
+        parent: &gtk::Window,
+        action: &str,
+        mut files: Vec<File>,
+        dir: File,
+        targets: Targets,
+    ) -> Result<bool> {
         files = selection_roots(files);
         let clipboard = parent.clipboard();
         if matches!(action, "cut" | "copy") {
             if files.is_empty() {
-                return Ok(());
+                return Ok(false);
             }
             let uris: Vec<_> = files.iter().map(|f| f.uri().to_string()).collect();
             let bytes = |mime, data: String| {
@@ -302,7 +359,7 @@ impl Ops {
             if action == "cut" {
                 crate::view::mark_cut(&clipboard, &provider, &files);
             }
-            return Ok(());
+            return Ok(false);
         }
         let mut clip = None;
         let mut action = action;
@@ -324,7 +381,7 @@ impl Ops {
         match action {
             "rename" if files.len() > 1 => {
                 let Some(names) = crate::rename::prompt(parent, &files).await else {
-                    return Ok(());
+                    return Ok(false);
                 };
                 ensure!(names.len() == files.len(), "The rename list changed.");
                 for item in &names {
@@ -339,7 +396,7 @@ impl Ops {
                     "Archive".into()
                 };
                 let Some((filename, secret)) = archive::compress_prompt(parent, &base).await else {
-                    return Ok(());
+                    return Ok(false);
                 };
                 validate(&filename)?;
                 input = filename;
@@ -347,7 +404,7 @@ impl Ops {
             }
             "new-folder" | "new-file" | "rename" => {
                 if action == "rename" && files.is_empty() {
-                    return Ok(());
+                    return Ok(false);
                 }
                 let (title, initial) = match action {
                     "new-folder" => ("New Folder", "New Folder".into()),
@@ -355,7 +412,7 @@ impl Ops {
                     _ => ("Rename", name(&files[0])?),
                 };
                 let Some(value) = prompt(parent, title, &initial).await else {
-                    return Ok(());
+                    return Ok(false);
                 };
                 validate(&value)?;
                 input = value;
@@ -364,7 +421,7 @@ impl Ops {
                 let message = if action == "empty-trash" {
                     "Permanently delete all items in Trash?".to_owned()
                 } else if files.is_empty() {
-                    return Ok(());
+                    return Ok(false);
                 } else if files.len() == 1 {
                     format!("Permanently delete “{}”?", name(&files[0])?)
                 } else {
@@ -379,15 +436,14 @@ impl Ops {
                 .await
                     != 1
                 {
-                    return Ok(());
+                    return Ok(false);
                 }
             }
             "undo" | "redo" => {}
-            _ if files.is_empty() => return Ok(()),
+            _ if files.is_empty() => return Ok(false),
             _ => {}
         }
         let session = &self.0.session;
-        let activity = session.start(action, &files, &dir)?;
         let history = if matches!(action, "undo" | "redo") {
             let stack = if action == "undo" {
                 &session.undo
@@ -406,12 +462,34 @@ impl Ops {
         let tracker = progress::Tracker::default();
         let (sender, receiver) = mpsc::channel();
         let cancel = Cancellable::new();
+        let ticket = session
+            .transfers
+            .begin(action, &files, &dir, &tracker, &cancel);
+        let mut display = progress::Display::new(&self.0.shelf, action, &cancel, &tracker);
+        while tracker.queued() && !cancel.is_cancelled() {
+            ticket.update();
+            display.update(parent, &tracker, None);
+            glib::timeout_future(Duration::from_millis(80)).await;
+        }
+        if cancel.is_cancelled() {
+            session.transfers.finish(&ticket, true, false);
+            return Ok(false);
+        }
+        let activity = match session.start(action, &files, &dir) {
+            Ok(active) => active,
+            Err(e) => {
+                session.transfers.finish(&ticket, true, false);
+                return Err(e);
+            }
+        };
         let mut job = Job {
+            targets,
             lease: Some(activity.lease.clone()),
             notices: sender,
             tracker: tracker.clone(),
             cancel: cancel.clone(),
-            created: vec![],
+            changes: Changes::default(),
+            journal: None,
             moves: vec![],
             skipped: false,
             choices: Vec::new(),
@@ -420,17 +498,26 @@ impl Ops {
             incomplete_history: false,
         };
         let operation = action.to_string();
+        let recover = action == "transfer"
+            && self.0.settings.borrow().recover_copies
+            && dir.has_uri_scheme("file")
+            && files.iter().all(|f| f.has_uri_scheme("file"));
         let worker = gio::spawn_blocking(move || {
+            if recover {
+                job.journal = transfers::recovery::record(&files, &dir, &job.cancel);
+                if job.journal.is_none() {
+                    job.tracker.recovery_unavailable();
+                }
+            }
             let result = job.perform(&operation, files, dir, input, history);
             (
                 result,
-                job.created,
+                job.changes,
                 job.moves,
                 job.skipped,
                 job.incomplete_history,
             )
         });
-        let mut display = progress::Display::new(&self.0.shelf, action, &cancel);
         loop {
             match receiver.try_recv() {
                 Ok(Notice::Password(filename, reply)) => {
@@ -445,13 +532,16 @@ impl Ops {
                 Err(mpsc::TryRecvError::Disconnected) => break,
                 Err(mpsc::TryRecvError::Empty) => {}
             }
-            display.update(parent, &tracker, &activity);
+            ticket.update();
+            display.update(parent, &tracker, Some(&activity));
             glib::timeout_future(Duration::from_millis(80)).await;
         }
         drop(display);
-        let (result, created, mut moves, skipped, incomplete_history) = worker
-            .await
-            .map_err(|_| anyhow!("The file worker stopped unexpectedly."))?;
+        let Ok((result, changes, mut moves, skipped, incomplete_history)) = worker.await else {
+            session.transfers.finish(&ticket, true, false);
+            bail!("The file worker stopped unexpectedly.");
+        };
+        session.transfers.finish(&ticket, result.is_err(), skipped);
         if result.is_ok()
             && !skipped
             && let Some(provider) = clip
@@ -459,13 +549,6 @@ impl Ops {
         {
             let _ = clipboard.set_content(None::<&gdk::ContentProvider>);
         }
-        let renamed = moves
-            .iter()
-            .filter_map(|step| match step {
-                Step::Move { from, to, .. } => Some((to.clone(), from.clone())),
-                _ => None,
-            })
-            .collect();
         // Never offer a partial inverse when the backend cannot identify all changed items.
         if incomplete_history {
             session.undo.borrow_mut().clear();
@@ -499,11 +582,11 @@ impl Ops {
                 session.redo.borrow_mut().clear();
             }
         }
-        (self.0.done)(created, renamed);
+        (self.0.done)(changes);
         if cancel.is_cancelled() {
-            return Ok(());
+            return Ok(false);
         }
-        result
+        result.map(|_| !skipped)
     }
 }
 
@@ -631,6 +714,7 @@ fn validate(value: &str) -> Result<()> {
 
 impl Job {
     fn check(&self) -> Result<()> {
+        self.tracker.wait(&self.cancel);
         ensure!(!self.cancel.is_cancelled(), "Cancelled");
         Ok(())
     }
@@ -685,7 +769,7 @@ impl Job {
                         file: original.clone(),
                         id: stamp.id,
                     });
-                    self.created.push(original);
+                    self.changes.created.push(original);
                 } else {
                     self.record_created(&original);
                 }
@@ -708,6 +792,7 @@ impl Job {
             .monitor_directory(gio::FileMonitorFlags::NONE, Cancellable::NONE)
             .ok();
         file.trash(Some(&self.cancel))?;
+        self.changes.removed.push(file.clone());
         if let Some(stamp) = stamp
             && let Some(step) = find_in_trash(file, &stamp, tree)
         {
@@ -729,7 +814,7 @@ impl Job {
                 self.record_tree(file, digest);
             } else {
                 self.incomplete_history = true;
-                self.created.push(file.clone());
+                self.changes.created.push(file.clone());
             }
             return;
         }
@@ -748,7 +833,7 @@ impl Job {
         } else {
             self.incomplete_history = true;
         }
-        self.created.push(file.clone());
+        self.changes.created.push(file.clone());
     }
 
     fn transfer_item(&mut self, src: &File, mut dest: File, moving: bool) -> Result<()> {
@@ -829,7 +914,7 @@ impl Job {
         if moving && self.children(source)?.is_empty() {
             self.retire_merged_folder(source)?;
         }
-        self.created.push(dest.clone());
+        self.changes.created.push(dest.clone());
         Ok(())
     }
 
@@ -887,6 +972,18 @@ impl Job {
             }
         }
         bail!("No available file name")
+    }
+
+    fn destination(&self, action: &str, file: &File, dir: &File) -> Result<File> {
+        match action {
+            "duplicate" => file.parent().context("Cannot duplicate a volume root"),
+            "compare" => self
+                .targets
+                .get(&file.uri())
+                .cloned()
+                .context("Missing comparison destination"),
+            _ => Ok(dir.clone()),
+        }
     }
 
     fn perform(
@@ -976,7 +1073,10 @@ impl Job {
             ensure!(file.parent().is_some(), "Cannot operate on a volume root");
             match action {
                 "trash" => self.trash(file)?,
-                "empty-trash" | "delete" => self.delete(file)?,
+                "empty-trash" | "delete" => {
+                    self.delete(file)?;
+                    self.changes.removed.push(file.clone());
+                }
                 "restore" => {
                     ensure!(
                         file.has_uri_scheme("trash"),
@@ -1016,12 +1116,8 @@ impl Job {
                     }
                 }
                 "extract" => self.extract(file, &dir)?,
-                "duplicate" | "transfer" | "move" => {
-                    let parent = if action == "duplicate" {
-                        file.parent().unwrap()
-                    } else {
-                        dir.clone()
-                    };
+                "duplicate" | "transfer" | "move" | "compare" => {
+                    let parent = self.destination(action, file, &dir)?;
                     self.transfer_item(file, parent.child(base), action == "move")?;
                 }
                 _ => bail!("Unknown operation {action}"),
@@ -1037,6 +1133,9 @@ impl Job {
     }
 
     fn remember_move(&mut self, src: &File, dest: &File) {
+        // Many remote backends lack the stable identity needed for Undo.
+        // Refresh both locations even when no history step can be recorded.
+        self.changes.renamed.push((src.clone(), dest.clone()));
         if let Some(stamp) = Stamp::read(dest) {
             self.moves.push(Step::Move {
                 from: dest.clone(),
@@ -1046,7 +1145,7 @@ impl Job {
         } else {
             self.incomplete_history = true;
         }
-        self.created.push(dest.clone());
+        self.changes.created.push(dest.clone());
     }
 
     fn move_file(&self, src: &File, dest: &File) -> Result<()> {
@@ -1059,7 +1158,10 @@ impl Job {
             dest,
             CopyFlags::NOFOLLOW_SYMLINKS,
             Some(&self.cancel),
-            Some(&mut |bytes, total| self.tracker.report(bytes, total)),
+            Some(&mut |bytes, total| {
+                self.tracker.report(bytes, total);
+                self.tracker.wait(&self.cancel);
+            }),
         ) {
             Ok(()) => Ok(()),
             Err(e) if e.matches(gio::IOErrorEnum::WouldRecurse) => {
@@ -1074,6 +1176,21 @@ impl Job {
         }
     }
 
+    fn stage(&self, parent: &Path) -> Result<tempfile::TempDir> {
+        if let Some(journal) = &self.journal {
+            // One private, unpredictable name per job. Each item finishes
+            // and drops its stage before the next item starts.
+            let name = transfers::recovery::stage_name(journal.path())?;
+            return Ok(tempfile::Builder::new()
+                .prefix(&name)
+                .rand_bytes(0)
+                .tempdir_in(parent)?);
+        }
+        Ok(tempfile::Builder::new()
+            .prefix(".harbor-")
+            .tempdir_in(parent)?)
+    }
+
     fn copy_tree(&self, src: &File, dest: &File) -> Result<()> {
         self.check()?;
         // Never publish a partial local copy if a long-running transfer
@@ -1082,9 +1199,7 @@ impl Job {
             && let Some(path) = dest.path()
         {
             let parent = path.parent().context("No destination directory")?;
-            let stage = tempfile::Builder::new()
-                .prefix(".harbor-")
-                .tempdir_in(parent)?;
+            let stage = self.stage(parent)?;
             let incoming = stage.path().join("incoming");
             self.copy_tree_into(src, &File::for_path(&incoming))?;
             self.check()?;
@@ -1096,14 +1211,33 @@ impl Job {
     }
 
     fn copy_tree_into(&self, src: &File, dest: &File) -> Result<()> {
+        if self.tracker.verifying_copies() {
+            // The destination is still staged privately, including Replace.
+            let before = self.snapshot(src)?;
+            self.copy_contents(src, dest)?;
+            let after = self.snapshot(dest)?;
+            ensure!(
+                before.payload == after.payload,
+                "The copy could not be verified."
+            );
+            self.verify_tree(src, Some(before))?;
+            return Ok(());
+        }
+        self.copy_contents(src, dest)
+    }
+
+    fn copy_contents(&self, src: &File, dest: &File) -> Result<()> {
         self.progress(src)?;
         ensure!(
             !dest.equal(src) && !dest.has_prefix(src),
             "A folder cannot be copied into itself."
         );
-        let kind = src
-            .query_info("standard::type", NOFOLLOW, Some(&self.cancel))?
-            .file_type();
+        let info = src.query_info(
+            "standard::type,standard::size",
+            NOFOLLOW,
+            Some(&self.cancel),
+        )?;
+        let kind = info.file_type();
         if kind == gio::FileType::Directory {
             if let (Some(s), Some(d)) = (src.path(), dest.parent().and_then(|p| p.path())) {
                 ensure!(
@@ -1113,11 +1247,45 @@ impl Job {
             }
             dest.make_directory(Some(&self.cancel))?;
             for child in self.children(src)? {
-                self.copy_tree_into(
+                self.copy_contents(
                     &child,
                     &dest.child(child.basename().context("No file name")?),
                 )?;
             }
+        } else if kind == gio::FileType::Regular
+            && !src.has_uri_scheme("file")
+            && dest.has_uri_scheme("file")
+        {
+            // Drive the download from this worker so Pause and the rate
+            // limit gate actual reads. A GVfs daemon may ignore a blocked
+            // progress callback on g_file_copy.
+            let input = src.read(Some(&self.cancel))?;
+            let mut output =
+                fs::File::create_new(dest.path().context("Expected a local destination")?)?;
+            let size = crate::file_info::size(&info).unwrap_or_default();
+            let mut buffer = vec![0u8; 128 * 1024];
+            let mut bytes = 0;
+            loop {
+                self.check()?;
+                let count = input.read(&mut buffer, Some(&self.cancel))?;
+                if count == 0 {
+                    break;
+                }
+                output.write_all(&buffer[..count])?;
+                bytes += count as i64;
+                self.tracker.report(bytes, size as i64);
+            }
+            ensure!(
+                size == 0 || bytes as u64 == size,
+                "The download was incomplete."
+            );
+            output.flush()?;
+            // Preserve ordinary timestamps where the backend supports them.
+            let _ = src.copy_attributes(
+                dest,
+                CopyFlags::NOFOLLOW_SYMLINKS | CopyFlags::TARGET_DEFAULT_PERMS,
+                Some(&self.cancel),
+            );
         } else {
             ensure!(
                 kind != gio::FileType::Special,
@@ -1127,7 +1295,10 @@ impl Job {
                 dest,
                 CopyFlags::NOFOLLOW_SYMLINKS,
                 Some(&self.cancel),
-                Some(&mut |bytes, total| self.tracker.report(bytes, total)),
+                Some(&mut |bytes, total| {
+                    self.tracker.report(bytes, total);
+                    self.tracker.wait(&self.cancel);
+                }),
             )?;
         }
         Ok(())
@@ -1157,11 +1328,13 @@ mod tests {
     use tempfile::tempdir;
     pub(super) fn job() -> Job {
         Job {
+            targets: Targets::new(),
             lease: None,
             cancel: Cancellable::new(),
             notices: mpsc::channel().0,
             tracker: progress::Tracker::default(),
-            created: vec![],
+            changes: Changes::default(),
+            journal: None,
             moves: vec![],
             skipped: false,
             choices: Vec::new(),

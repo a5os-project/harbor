@@ -20,6 +20,29 @@ pub struct FolderView {
 // its preferences, favorites or per-folder settings again.
 pub type Config = Rc<LazyCell<RefCell<Settings>>>;
 
+#[cfg(test)]
+pub fn test_config() -> Config {
+    Rc::new(LazyCell::new(RefCell::default))
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug, Default)]
+pub struct SavedTab {
+    pub uri: String,
+    pub pinned: bool,
+    pub query: String,
+    pub contents: bool,
+    pub kind: String,
+    pub date: u32,
+    pub age: u32,
+    pub day: Option<(i32, i32, i32)>,
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug, Default)]
+pub struct Workspace {
+    pub panes: Vec<(Vec<SavedTab>, usize)>,
+    pub right_active: bool,
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
 pub struct Settings {
@@ -55,6 +78,10 @@ pub struct Settings {
     pub width: i32,
     pub height: i32,
     pub stars: BTreeSet<String>,
+    pub recover_copies: bool,
+    pub workspaces: BTreeMap<String, Workspace>,
+    pub searches: BTreeMap<String, SavedTab>,
+    pub tags: BTreeMap<String, BTreeSet<String>>,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -91,6 +118,10 @@ impl Default for Settings {
             width: 1100,
             height: 720,
             stars: BTreeSet::new(),
+            recover_copies: false,
+            workspaces: BTreeMap::new(),
+            searches: BTreeMap::new(),
+            tags: BTreeMap::new(),
         }
     }
 }
@@ -195,9 +226,10 @@ impl Settings {
     pub fn save(&self) -> anyhow::Result<()> {
         let path = Self::path();
         fs::create_dir_all(path.parent().unwrap())?;
-        let tmp = path.with_extension("tmp");
-        fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
-        fs::rename(tmp, path)?;
+        // Saved search terms and locations are private to this account.
+        let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+        serde_json::to_writer_pretty(&mut tmp, self)?;
+        tmp.persist(path)?;
         Ok(())
     }
 }
@@ -235,6 +267,11 @@ impl<T: PartialEq> History<T> {
 pub fn home() -> gio::File {
     gio::File::for_path(glib::home_dir())
 }
+// Asking for a GVfs path can synchronously contact the mount daemon.
+pub fn local_path(file: &gio::File) -> Option<std::path::PathBuf> {
+    file.has_uri_scheme("file").then(|| file.path()).flatten()
+}
+
 pub fn name(file: &gio::File) -> String {
     if file.equal(&home()) {
         return "Home".into();

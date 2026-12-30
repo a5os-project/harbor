@@ -3,14 +3,14 @@ use super::{Event, Places, alert};
 pub(super) use controls::{Device, Open};
 use gtk::{gio, glib, prelude::*};
 
-pub(super) fn remote(file: &gio::File) -> bool {
+pub(crate) fn remote(file: &gio::File) -> bool {
     matches!(
         file.uri_scheme().as_deref(),
         Some("smb" | "sftp" | "ftp" | "ftps" | "dav" | "davs" | "nfs" | "afp" | "ssh")
     )
 }
 
-fn address(text: &str) -> anyhow::Result<gio::File> {
+pub(super) fn address(text: &str) -> anyhow::Result<gio::File> {
     let value = text.trim();
     let value = if let Some(share) = value.strip_prefix(r"\\") {
         format!("smb://{}", share.replace('\\', "/"))
@@ -19,13 +19,18 @@ fn address(text: &str) -> anyhow::Result<gio::File> {
     } else {
         value.to_string()
     };
-    let uri = glib::Uri::parse(&value, glib::UriFlags::HAS_PASSWORD)?;
+    let uri = glib::Uri::parse(
+        &value,
+        glib::UriFlags::HAS_PASSWORD | glib::UriFlags::HAS_AUTH_PARAMS,
+    )?;
     anyhow::ensure!(
         uri.host().is_some_and(|s| !s.is_empty()),
         "Enter a server name."
     );
     anyhow::ensure!(
-        uri.password().is_none(),
+        uri.password().is_none()
+            && uri.auth_params().is_none()
+            && !uri.user().is_some_and(|user| user.contains(':')),
         "Leave passwords out of the address. You will be asked for credentials when required."
     );
     let file = gio::File::for_uri(&value);
@@ -47,44 +52,7 @@ impl Places {
             self.emit(open(file));
             return;
         }
-        let Some(parent) = self.0.window.upgrade() else {
-            return;
-        };
-        let places = self.clone();
-        glib::spawn_future_local(async move {
-            let query = || {
-                file.query_info_future(
-                    "standard::type",
-                    gio::FileQueryInfoFlags::NONE,
-                    glib::Priority::DEFAULT,
-                )
-            };
-            let mut result = query().await;
-            if matches!(&result,Err(e) if e.matches(gio::IOErrorEnum::NotMounted)) {
-                let op = gtk::MountOperation::new(Some(&parent));
-                if let Err(e) = file
-                    .mount_enclosing_volume_future(gio::MountMountFlags::NONE, Some(&op))
-                    .await
-                    && !e.matches(gio::IOErrorEnum::AlreadyMounted)
-                {
-                    if !e.matches(gio::IOErrorEnum::FailedHandled)
-                        && !e.matches(gio::IOErrorEnum::Cancelled)
-                    {
-                        alert(&parent, e.message());
-                    }
-                    return;
-                }
-                result = query().await;
-            }
-            if let Err(e) = result {
-                alert(&parent, e.message());
-                return;
-            }
-            if bookmark {
-                places.bookmark(&file);
-            }
-            places.emit(open(file));
-        });
+        self.connect_remote(file, bookmark, open);
     }
 
     pub(super) fn connect_server(&self) {

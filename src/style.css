@@ -58,3 +58,12 @@ headerbar button:active,
 /* Match Horizon while retaining native focus, high contrast and title actions. */
 headerbar { min-height: 42px; padding-top: 1px; padding-bottom: 1px; }
 headerbar windowcontrols button { min-width: 30px; min-height: 32px; padding: 0; }
+.tag-purple { color: #a56de2; }
+.tag-yellow { color: #ce9c0a; }
+
+.harbor-pane { padding: 3px 8px 3px 14px; background-color: var(--window-bg-color); }
+.harbor-pane.active {
+    background-color: alpha(var(--accent-bg-color), .11);
+    box-shadow: inset 0 -2px var(--accent-bg-color);
+}
+.harbor-pane button { padding: 3px; min-height: 24px; min-width: 24px; }

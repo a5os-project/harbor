@@ -18,7 +18,7 @@ cleanup() {
     rm -rf -- "$root"
 }
 trap cleanup EXIT
-export HOME=$root XDG_RUNTIME_DIR=$root/run XDG_DATA_HOME=$root/data XDG_CONFIG_HOME=$root/config XDG_CACHE_HOME=$root/cache
+export HOME=$root XDG_RUNTIME_DIR=$root/run XDG_DATA_HOME=$root/data XDG_CONFIG_HOME=$root/config XDG_CACHE_HOME=$root/cache XDG_STATE_HOME=$root/state
 mkdir -m 700 "$XDG_RUNTIME_DIR"
 unset DISPLAY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS SESSION_MANAGER XAUTHORITY
 export GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none GSETTINGS_BACKEND=memory
@@ -31,6 +31,7 @@ timeout 35s xvfb-run -a -s '-screen 0 960x750x24 -nolisten tcp' dbus-run-session
 gio mount "$HARBOR_JOBS_DAV"
 trap 'gio mount -u "$HARBOR_JOBS_DAV"' EXIT
 "$binary" --ignored --exact ops::progress::tests::parallel_jobs_and_shared_history --nocapture
+G_DEBUG=fatal-criticals "$binary" --ignored --exact ops::transfers::tests::transfers_window_queue_pause_and_cancel --nocapture
 G_DEBUG=fatal-criticals "$binary" --ignored --exact ops::archive::publish::tests::webdav_archive_output --nocapture
 INNER
 show_log=no

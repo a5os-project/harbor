@@ -20,7 +20,7 @@ fn private_stage(parent: &Path) -> Result<tempfile::TempDir> {
 
 pub(super) fn check_destination(dir: &File) -> Result<()> {
     ensure!(
-        !["recent", "starred", "trash", "network"]
+        !["recent", "starred", "trash", "network", "harbor-tag"]
             .iter()
             .any(|scheme| dir.has_uri_scheme(scheme)),
         "Choose a writable folder for the archive."

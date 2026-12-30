@@ -46,7 +46,7 @@ fn control(icon: &str, tip: &str, action: &str) -> gtk::Button {
 }
 
 impl Inspector {
-    pub fn new(tabs: &adw::TabView) -> Self {
+    pub fn new(tabs: &impl IsA<gtk::Widget>) -> Self {
         let sidebar = gtk::Box::new(gtk::Orientation::Vertical, 0);
         sidebar.add_css_class("harbor-inspector");
         let top = gtk::Box::new(gtk::Orientation::Horizontal, 2);

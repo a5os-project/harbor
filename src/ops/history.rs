@@ -4,7 +4,7 @@ use super::*;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) struct Snapshot {
-    payload: blake3::Hash,
+    pub(super) payload: blake3::Hash,
     identity: blake3::Hash,
 }
 
@@ -50,6 +50,7 @@ impl Job {
                 let input = file.read(Some(&self.cancel))?;
                 let mut buffer = vec![0u8; 128 * 1024];
                 loop {
+                    self.check()?;
                     let n = input.read(&mut buffer, Some(&self.cancel))?;
                     if n == 0 {
                         break;
@@ -126,7 +127,7 @@ impl Job {
         } else {
             self.incomplete_history = true;
         }
-        self.created.push(file.clone());
+        self.changes.created.push(file.clone());
     }
 }
 

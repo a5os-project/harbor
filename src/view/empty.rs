@@ -60,7 +60,8 @@ pub(super) fn show(status: &adw::StatusPage, folder: Option<&gio::File>, search:
         Some(dir) if dir.equal(&gio::File::for_uri("trash:///")) => (Art::Trash, "Trash Is Empty"),
         Some(dir) if dir.has_uri_scheme("recent") => (Art::Folder, "No Recent Files"),
         Some(dir) if dir.has_uri_scheme("network") => (Art::Folder, "No Locations Found"),
-        None => (Art::Folder, "No Favorites"),
+        Some(dir) if dir.has_uri_scheme("starred") => (Art::Folder, "No Favorites"),
+        Some(dir) if dir.has_uri_scheme("harbor-tag") => (Art::Folder, "No Tagged Files"),
         _ => (Art::Folder, "This Folder Is Empty"),
     };
     appearance::PREFS.with(|prefs| {

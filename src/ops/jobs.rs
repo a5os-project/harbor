@@ -8,6 +8,7 @@ use std::{
 
 #[derive(Default)]
 pub(super) struct Session {
+    pub(super) transfers: transfers::Desk,
     pub undo: RefCell<Vec<Moves>>,
     pub redo: RefCell<Vec<Moves>>,
     active: Cell<usize>,
@@ -169,6 +170,13 @@ impl Claims {
 }
 
 impl Lease {
+    pub(super) fn reserve_member(&self, source: &File, dest: &File) -> Result<()> {
+        let mut claims = Claims::default();
+        claims.reads.add(source);
+        claims.writes.add(dest);
+        self.reserve(claims)
+    }
+
     fn reserve(&self, claims: Claims) -> Result<()> {
         let mut jobs = self.registry.lock().unwrap_or_else(|e| e.into_inner());
         ensure!(
@@ -222,8 +230,10 @@ impl Job {
                         claims.reads.add(file);
                     }
                     match action {
-                        "move" | "transfer" => {
-                            let target = dir.child(file.basename().context("No file name")?);
+                        "move" | "transfer" | "compare" => {
+                            let target = self
+                                .destination(action, file, dir)?
+                                .child(file.basename().context("No file name")?);
                             if !target.equal(file) {
                                 claims.writes.add(&target);
                             }

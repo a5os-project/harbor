@@ -13,10 +13,18 @@ use std::{
 };
 
 mod archive;
+mod archive_browser;
+mod library;
+mod panes;
+mod project;
 mod search;
+mod sharing;
+mod storage;
+mod tools;
 use search::Filters;
 struct Tab {
     page: adw::TabPage,
+    scroll_watch: RefCell<Option<glib::SignalHandlerId>>,
     view: View,
     history: RefCell<History<gio::File>>,
     query: RefCell<String>,
@@ -26,6 +34,7 @@ struct Tab {
     contents: Cell<bool>,
     count: Cell<usize>,
     serial: Cell<u64>,
+    needs_mount: Cell<bool>,
 }
 impl Tab {
     fn dir(&self) -> gio::File {
@@ -77,7 +86,7 @@ pub(crate) fn breadcrumbs(
     let mut path = vec![dir.clone()];
     while path.len() < 128 {
         let f = path.last().unwrap();
-        if f.equal(&home()) {
+        if f.equal(&home()) || f.has_uri_scheme("harbor-tag") {
             break;
         }
         if let Some(p) = f.parent() {
@@ -119,7 +128,7 @@ pub struct Browser {
     split: adw::OverlaySplitView,
     inspector: details::Inspector,
     places: Places,
-    tabs: adw::TabView,
+    panes: panes::Panes,
     pages: RefCell<Vec<Rc<Tab>>>,
     closed: RefCell<Vec<gio::File>>,
     ops: OnceCell<Ops>,
@@ -172,6 +181,11 @@ const ACTIONS: &[(&str, &[&str])] = &[
     ("search-home", &["<Ctrl><Shift>f"]),
     ("end-search", &[]),
     ("sidebar", &["F9"]),
+    ("split", &["F3"]),
+    ("switch-pane", &["F6"]),
+    ("compare", &["<Ctrl><Shift>F3"]),
+    ("copy-across", &[]),
+    ("move-across", &[]),
     ("layout", &[]),
     ("grid", &["<Ctrl>1"]),
     ("list", &["<Ctrl>2"]),
@@ -247,6 +261,17 @@ const ACTIONS: &[(&str, &[&str])] = &[
     ("move-to", &[]),
     ("email", &[]),
     ("wallpaper", &[]),
+    ("transfers", &["<Ctrl><Shift>y"]),
+    ("browse-archive", &[]),
+    ("workspaces", &["<Ctrl><Alt>w"]),
+    ("save-workspace", &["<Ctrl><Shift>s"]),
+    ("save-search", &[]),
+    ("tags", &[]),
+    ("project", &["<Ctrl><Shift>p"]),
+    ("versions", &[]),
+    ("send-device", &[]),
+    ("cloud", &[]),
+    ("storage", &[]),
     ("menu", &["F10"]),
 ];
 thread_local! {
@@ -310,24 +335,63 @@ impl Browser {
         None
     }
     pub fn present(app: &adw::Application, settings: Config, files: &[gio::File]) {
-        if let [file] = files {
-            let item = file.path().is_some_and(|p| p.is_file());
-            let parent = file.parent();
-            let dir = if item {
-                parent.as_ref().unwrap_or(file)
-            } else {
-                file
-            };
-            if let Some((b, t)) = Self::existing(dir) {
-                b.tabs.set_selected_page(&t.page);
-                if item {
-                    t.view.select(files);
+        Self::open_locations(app, settings, files, false);
+    }
+
+    // Only external requests can mix files and folders. Never stat a path
+    // through GVfs FUSE, or block the window on a slow local filesystem.
+    fn open_locations(
+        app: &adw::Application,
+        settings: Config,
+        files: &[gio::File],
+        new_window: bool,
+    ) {
+        let app = app.clone();
+        let hold = app.hold();
+        let files = files.to_vec();
+        glib::spawn_future_local(async move {
+            let _hold = hold;
+            let mut locations = Vec::new();
+            for file in files {
+                let item = file.has_uri_scheme("file")
+                    && !file.equal(&home())
+                    && file
+                        .query_info_future(
+                            "standard::type",
+                            gio::FileQueryInfoFlags::NONE,
+                            glib::Priority::DEFAULT,
+                        )
+                        .await
+                        .is_ok_and(|i| i.file_type() == gio::FileType::Regular);
+                let folder = if item {
+                    file.parent().unwrap_or_else(|| file.clone())
+                } else {
+                    file.clone()
+                };
+                locations.push((folder, item.then_some(file)));
+            }
+            if !new_window
+                && let [(dir, item)] = locations.as_slice()
+                && let Some((b, t)) = Self::existing(dir)
+            {
+                b.select_tab(&t);
+                if let Some(item) = item {
+                    t.view.select(std::slice::from_ref(item));
                 }
                 b.window.present();
                 return;
             }
-        }
-        Self::show(app, settings, files);
+            let dirs = locations
+                .iter()
+                .map(|(dir, _)| dir.clone())
+                .collect::<Vec<_>>();
+            let b = Self::show(&app, settings, &dirs);
+            for (tab, (_, item)) in b.pages.borrow().iter().zip(locations) {
+                if let Some(item) = item {
+                    tab.view.select(&[item]);
+                }
+            }
+        });
     }
 
     pub fn show(app: &adw::Application, settings: Config, files: &[gio::File]) -> Rc<Self> {
@@ -447,6 +511,11 @@ impl Browser {
             .action_name("win.containing")
             .build();
         filterbar.append(&reveal);
+        filterbar.append(&button(
+            "document-save-symbolic",
+            "Save Search",
+            "save-search",
+        ));
         let done = button("window-close-symbolic", "Close Search (Esc)", "end-search");
         filterbar.append(&done);
         filterbar.set_visible(false);
@@ -456,10 +525,6 @@ impl Browser {
             move |bar| filterbar.set_visible(bar.visible_child_name().as_deref() == Some("search"))
         ));
         body.add_top_bar(&filterbar);
-        let tabs = adw::TabView::new();
-        let strip = adw::TabBar::new();
-        strip.set_view(Some(&tabs));
-        body.add_top_bar(&strip);
         let trash_bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         trash_bar.add_css_class("toolbar");
         trash_bar.append(
@@ -482,7 +547,9 @@ impl Browser {
         }
         trash_bar.set_visible(false);
         body.add_top_bar(&trash_bar);
-        let inspector = details::Inspector::new(&tabs);
+        body.add_top_bar(&places.network_bar());
+        let panes = panes::Panes::new();
+        let inspector = details::Inspector::new(&panes.root);
         let compact = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
             adw::BreakpointConditionLengthType::MaxWidth,
             630.,
@@ -526,7 +593,7 @@ impl Browser {
             split,
             inspector,
             places,
-            tabs,
+            panes,
             pages: RefCell::default(),
             closed: RefCell::default(),
             ops: OnceCell::new(),
@@ -553,18 +620,9 @@ impl Browser {
         WINDOWS.with_borrow_mut(|windows| windows.push(Rc::downgrade(&b)));
         b.wire();
         header.pack_end(&b.ops.get().unwrap().progress_button());
-        b.wire_navigation(&strip);
+        b.wire_navigation();
         for file in files {
-            if file.path().is_some_and(|p| p.is_file())
-                && let Some(dir) = file.parent()
-            {
-                b.add_tab(dir);
-                if let Some(t) = b.active() {
-                    t.view.select(std::slice::from_ref(file));
-                }
-            } else {
-                b.add_tab(file.clone());
-            }
+            b.add_tab(file.clone());
         }
         if maximize {
             b.window.maximize();
@@ -584,7 +642,7 @@ impl Browser {
         }
         groups.retain(|(dir, items)| {
             if let Some((b, t)) = Self::existing(dir) {
-                b.tabs.set_selected_page(&t.page);
+                b.select_tab(&t);
                 t.view.select(items);
                 b.window.present();
                 return false;
@@ -604,7 +662,7 @@ impl Browser {
         let Some(first) = files.first() else { return };
         let dir = first.parent().unwrap_or_else(home);
         let b = if let Some((b, t)) = Self::existing(&dir) {
-            b.tabs.set_selected_page(&t.page);
+            b.select_tab(&t);
             b
         } else {
             Self::show(app, settings, &[dir])
@@ -640,7 +698,7 @@ impl Browser {
         b.search.set_text(query);
     }
     fn active(&self) -> Option<Rc<Tab>> {
-        let page = self.tabs.selected_page()?;
+        let page = self.tabs().selected_page()?;
         self.pages.borrow().iter().find(|t| t.page == page).cloned()
     }
     fn parent(&self) -> &gtk::Window {
@@ -657,22 +715,68 @@ impl Browser {
     }
     fn wire(self: &Rc<Self>) {
         let weak = Rc::downgrade(self);
-        let ops = Ops::new(self.parent(), move |files, renamed| {
-            if let Some(b) = weak.upgrade()
-                && let Some(t) = b.active()
+        let settings = self.settings.clone();
+        let ops = Ops::new(self.parent(), self.settings.clone(), move |changes| {
+            let origin = weak.upgrade();
+            let windows = Self::windows();
+            let tags_changed = library::remove_tags(&mut settings.borrow_mut(), &changes.removed);
+            if tags_changed
+                && let Err(e) = settings.borrow().save()
+                && let Some(b) = windows.first()
             {
-                for (old, new) in renamed {
-                    b.relocate(&old, &new);
+                b.notify(&format!("Could not save tags: {e}"));
+            }
+            // Refresh independently of the lifetime of the window that started
+            // the job. A remote share may have no directory monitor at all.
+            let mut parents = std::collections::HashSet::new();
+            for f in changes
+                .created
+                .iter()
+                .chain(&changes.removed)
+                .chain(changes.renamed.iter().map(|(old, _)| old))
+            {
+                if let Some(parent) = f.parent() {
+                    parents.insert(parent.uri());
                 }
-                let visible = files
-                    .into_iter()
-                    .filter(|f| f.parent().is_some_and(|p| p.equal(&t.dir())))
-                    .collect::<Vec<_>>();
-                if !visible.is_empty() {
-                    b.reload(&t);
-                    t.view.select(&visible);
-                } else if virtual_dir(&t.dir()) || !t.query.borrow().is_empty() {
-                    b.reload(&t);
+            }
+            for b in windows {
+                for (old, new) in &changes.renamed {
+                    b.relocate(old, new);
+                }
+                let active = origin
+                    .as_ref()
+                    .filter(|o| Rc::ptr_eq(o, &b))
+                    .and_then(|b| b.active());
+                for t in b.pages.borrow().iter() {
+                    let dir = t.dir();
+                    let selected = active.as_ref().is_some_and(|tab| Rc::ptr_eq(tab, t));
+                    if parents.contains(&dir.uri())
+                        || (selected && (virtual_dir(&dir) || t.searching()))
+                        || (tags_changed && dir.has_uri_scheme("harbor-tag"))
+                        || (dir.has_uri_scheme("trash") && !changes.removed.is_empty())
+                    {
+                        let items = if selected {
+                            changes
+                                .created
+                                .iter()
+                                .filter(|f| f.parent().is_some_and(|p| p.equal(&dir)))
+                                .cloned()
+                                .collect::<Vec<_>>()
+                        } else {
+                            vec![]
+                        };
+                        // Reconcile ordinary folders like a monitor event. Calling
+                        // select() here would transfer keyboard focus to an
+                        // inactive pane when its old selection is restored.
+                        if items.is_empty() && !virtual_dir(&dir) && !t.searching() {
+                            t.view.queue_refresh();
+                        } else {
+                            b.reload(t);
+                            if !items.is_empty() {
+                                t.view.select(&items);
+                            }
+                        }
+                    }
                 }
             }
         });
@@ -806,6 +910,16 @@ impl Browser {
                 match event {
                     places::Event::StarMoved(old, new) => b.relocate(&old, &new),
                     places::Event::StarsChanged => b.refresh_stars(),
+                    places::Event::Connecting => {
+                        if let Some(t) = b.active() {
+                            t.serial.set(t.serial.get() + 1);
+                        }
+                    }
+                    places::Event::Mounted(dir) => {
+                        if let Some(t) = b.active().filter(|t| t.dir().equal(&dir)) {
+                            b.reload(&t);
+                        }
+                    }
                     places::Event::Open(dir) => b.go(dir),
                     places::Event::Tab(dir) => b.add_tab(dir),
                     places::Event::Window(dir) => b.spawn(dir),
@@ -832,59 +946,7 @@ impl Browser {
             &menu,
             &[("Close Other Tabs", "close-other"), ("Close Tab", "close")],
         );
-        self.tabs.set_menu_model(Some(&menu));
-        self.tabs.connect_setup_menu(|tabs, page| {
-            if let Some(page) = page {
-                tabs.set_selected_page(page)
-            }
-        });
-        let weak = Rc::downgrade(self);
-        self.tabs.connect_selected_page_notify(move |_| {
-            if let Some(b) = weak.upgrade() {
-                b.sync()
-            }
-        });
-        let weak = Rc::downgrade(self);
-        self.tabs.connect_create_window(move |_| {
-            let b = weak.upgrade()?;
-            let app = b.window.application().and_downcast::<adw::Application>()?;
-            Some(Self::show(&app, b.settings.clone(), &[]).tabs.clone())
-        });
-        let weak = Rc::downgrade(self);
-        self.tabs.connect_page_attached(move |_, page, _| {
-            let moved = MOVING_TABS.with_borrow_mut(|ts| {
-                ts.iter()
-                    .position(|t| t.page == *page)
-                    .map(|pos| ts.remove(pos))
-            });
-            if let (Some(b), Some(t)) = (weak.upgrade(), moved) {
-                b.wire_tab(&t);
-                b.pages.borrow_mut().push(t.clone());
-                b.tabs.set_selected_page(&t.page);
-                b.sync();
-            }
-        });
-        let weak = Rc::downgrade(self);
-        self.tabs.connect_page_detached(move |tabs, page, _| {
-            if let Some(b) = weak.upgrade() {
-                b.pages.borrow_mut().retain(|t| {
-                    if t.page == *page {
-                        if tabs.is_transferring_page() {
-                            MOVING_TABS.with_borrow_mut(|tabs| tabs.push(t.clone()));
-                        } else {
-                            b.closed.borrow_mut().push(t.dir());
-                        }
-                        false
-                    } else {
-                        true
-                    }
-                });
-                b.locations_changed();
-                if tabs.n_pages() == 0 {
-                    b.window.close();
-                }
-            }
-        });
+        self.wire_panes(&menu);
         let weak = Rc::downgrade(self);
         self.entry.connect_activate(move |e| {
             if let Some(b) = weak.upgrade()
@@ -960,34 +1022,6 @@ impl Browser {
                 b.escape()
             }
         });
-        let weak = Rc::downgrade(self);
-        let key = gtk::EventControllerKey::new();
-        key.set_propagation_phase(gtk::PropagationPhase::Capture);
-        key.connect_key_pressed(move |_, key, _, state| {
-            let Some(b) = weak.upgrade() else {
-                return glib::Propagation::Proceed;
-            };
-            if key == gdk::Key::F2
-                || (key == gdk::Key::space
-                    && !state.intersects(
-                        gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK,
-                    ))
-            {
-                b.action(if key == gdk::Key::F2 {
-                    "rename"
-                } else {
-                    "preview"
-                });
-                return glib::Propagation::Stop;
-            }
-            if key == gdk::Key::Escape {
-                b.escape();
-                return glib::Propagation::Stop;
-            }
-            glib::Propagation::Proceed
-        });
-        self.tabs.add_controller(key);
-
         // Replacing a folder's rows can leave the window without a focused
         // child. Handle unclaimed keys here, even while the next folder loads.
         let typing = gtk::EventControllerKey::new();
@@ -1070,7 +1104,7 @@ impl Browser {
             }
             glib::Propagation::Proceed
         });
-        self.tabs.add_controller(zoom);
+        self.panes.root.add_controller(zoom);
         let escape = gtk::EventControllerKey::new();
         let weak = Rc::downgrade(self);
         escape.set_propagation_phase(gtk::PropagationPhase::Capture);
@@ -1146,7 +1180,8 @@ impl Browser {
                     .map_or_else(|| u.clone(), |f| f.uri().to_string())
             })
             .collect();
-        let changed = config.move_views(old, new) || config.stars != stars;
+        let saved_moved = library::relocate_saved(&mut config, old, new);
+        let changed = config.move_views(old, new) || config.stars != stars || saved_moved;
         config.stars = stars;
         drop(config);
         if changed {
@@ -1162,7 +1197,10 @@ impl Browser {
                 }
             }
             let moved = relocated(&h.current, old, new);
-            let refresh = moved.is_some() || (changed && h.current.has_uri_scheme("starred"));
+            let refresh = moved.is_some()
+                || (changed
+                    && (h.current.has_uri_scheme("starred")
+                        || h.current.has_uri_scheme("harbor-tag")));
             if let Some(f) = moved {
                 h.current = f;
                 resync |= t.page.is_selected();
@@ -1215,9 +1253,10 @@ impl Browser {
     fn add_tab(self: &Rc<Self>, dir: gio::File) {
         let view = View::new();
         let widget = view.widget();
-        let page = self.tabs.append(&widget);
+        let page = self.tabs().append(&widget);
         let t = Rc::new(Tab {
             page,
+            scroll_watch: RefCell::default(),
             view,
             history: RefCell::new(History::new(dir.clone())),
             query: RefCell::default(),
@@ -1227,14 +1266,16 @@ impl Browser {
             contents: Cell::new(self.settings.borrow().default_contents),
             count: Cell::new(0),
             serial: Cell::new(0),
+            needs_mount: Cell::default(),
         });
         self.wire_tab(&t);
         self.pages.borrow_mut().push(t.clone());
-        self.tabs.set_selected_page(&t.page);
+        self.tabs().set_selected_page(&t.page);
         self.sync();
         self.reload(&t);
     }
     fn wire_tab(self: &Rc<Self>, t: &Rc<Tab>) {
+        self.link_scroll(t);
         let weak = Rc::downgrade(self);
         let tab = Rc::downgrade(t);
         t.view.connect(move |event| {
@@ -1244,7 +1285,7 @@ impl Browser {
             match event {
                 view::Event::Changed(n) => {
                     t.count.set(n);
-                    if Some(&t.page) == b.tabs.selected_page().as_ref() {
+                    if Some(&t.page) == b.tabs().selected_page().as_ref() {
                         b.status(&t);
                         if (n > 0 || !t.view.is_loading())
                             && b.focus_result.take()
@@ -1255,12 +1296,23 @@ impl Browser {
                         }
                     }
                 }
+                view::Event::NeedsMount(dir) => {
+                    // Restored background tabs must not open login prompts.
+                    if t.dir().equal(&dir) {
+                        if b.tabs().selected_page().as_ref() == Some(&t.page) {
+                            b.places.remount(dir);
+                        } else {
+                            t.needs_mount.set(true);
+                        }
+                    }
+                }
+                view::Event::Listed(dir) => b.places.record_listing(&dir, &t.view),
                 view::Event::Moved(old, new) => b.relocate(&old, &new),
                 view::Event::Open(f) => b.open(f),
                 view::Event::OpenSelection => b.action("open"),
                 view::Event::Hover(f) => {
-                    if b.tabs.selected_page().as_ref() == Some(&t.page) {
-                        b.go(f)
+                    if t.page.is_selected() {
+                        b.navigate(&t, f);
                     }
                 }
                 view::Event::Sort(key) => {
@@ -1287,29 +1339,41 @@ impl Browser {
     }
     fn go(self: &Rc<Self>, dir: gio::File) {
         if let Some(t) = self.active() {
-            let old = t.dir();
-            let returning = old.parent().is_some_and(|p| p.equal(&dir));
-            if !old.equal(&dir) {
-                t.history.borrow_mut().go(dir);
-            }
-            t.filters.set((0, 0));
-            t.view.clear_filter();
-            t.query.borrow_mut().clear();
-            t.serial.set(t.serial.get() + 1);
-            if self.split.is_collapsed() {
-                self.split.set_show_sidebar(false);
-            }
+            self.navigate(&t, dir);
+        }
+    }
+
+    fn navigate(self: &Rc<Self>, t: &Tab, dir: gio::File) {
+        let old = t.dir();
+        let returning = old.parent().is_some_and(|p| p.equal(&dir));
+        if !old.equal(&dir) {
+            t.history.borrow_mut().go(dir);
+        }
+        t.filters.set((0, 0));
+        t.view.clear_filter();
+        t.query.borrow_mut().clear();
+        t.serial.set(t.serial.get() + 1);
+        if self.split.is_collapsed() {
+            self.split.set_show_sidebar(false);
+        }
+        let active = self.tabs().selected_page().as_ref() == Some(&t.page);
+        if active {
             self.sync();
-            self.reload(&t);
-            if returning {
-                t.view.select(&[old]);
-            }
+        } else {
+            self.sync_panes();
+        }
+        self.reload(t);
+        if returning {
+            t.view.select(&[old]);
+        }
+        if active {
             t.view.focus_folder();
         }
     }
     fn open(self: &Rc<Self>, file: gio::File) {
+        self.places.cancel_connection();
         let Some(t) = self.active() else { return };
-        if file.has_uri_scheme("starred") {
+        if file.has_uri_scheme("starred") || file.has_uri_scheme("harbor-tag") {
             self.go(file);
             return;
         }
@@ -1326,7 +1390,10 @@ impl Browser {
                 )
             };
             let mut r = query().await;
-            if matches!(&r,Err(e) if e.matches(gio::IOErrorEnum::NotMounted)) {
+            if t.serial.get() != serial || !b.active().is_some_and(|tab| Rc::ptr_eq(&tab, &t)) {
+                return;
+            }
+            if matches!(&r,Err(e) if crate::places::needs_mount(e)) {
                 let op = gtk::MountOperation::new(Some(b.parent()));
                 match file
                     .mount_enclosing_volume_future(gio::MountMountFlags::NONE, Some(&op))
@@ -1339,7 +1406,7 @@ impl Browser {
                     }
                 }
             }
-            if t.serial.get() != serial || b.tabs.selected_page().as_ref() != Some(&t.page) {
+            if t.serial.get() != serial || b.tabs().selected_page().as_ref() != Some(&t.page) {
                 return;
             }
             match r {
@@ -1431,12 +1498,23 @@ impl Browser {
         );
     }
     fn reload(&self, t: &Tab) {
+        t.needs_mount.set(false);
         let dir = t.dir();
         let s = self.settings.borrow().clone();
         Self::layout_tab(t, &s);
         let q = t.query.borrow().clone();
-        if dir.has_uri_scheme("starred") {
+        if dir.has_uri_scheme("harbor-tag") {
+            let files = s
+                .tags
+                .get(&name(&dir))
+                .into_iter()
+                .flatten()
+                .map(|u| gio::File::for_uri(u))
+                .collect();
+            t.view.load_files(&dir, files, &q, t.contents.get());
+        } else if dir.has_uri_scheme("starred") {
             t.view.load_files(
+                &dir,
                 self.places
                     .starred(&s.stars)
                     .iter()
@@ -1487,6 +1565,7 @@ impl Browser {
         }
     }
     fn show_search(self: &Rc<Self>, t: &Tab) {
+        self.places.cancel_connection();
         // The filters enumerate all registered MIME types and build a calendar.
         // Leave them out of folder windows until the first search in each one.
         if self.filters.button.parent().is_none() {
@@ -1505,13 +1584,15 @@ impl Browser {
     }
     fn sync(self: &Rc<Self>) {
         self.focus_result.set(false);
+        self.sync_panes();
         let Some(t) = self.active() else { return };
         let dir = t.dir();
         self.window
             .set_title(Some(&format!("{} — Files", name(&dir))));
         self.update_layout_icon();
         self.places.set_location(&dir);
-        self.up.set_sensitive(dir.parent().is_some());
+        self.up
+            .set_sensitive(!dir.has_uri_scheme("harbor-tag") && dir.parent().is_some());
         self.compact_location.set_label(&name(&dir));
         self.scope.set_tooltip_text(Some(&dir.parse_name()));
         self.locations_changed();
@@ -1537,6 +1618,9 @@ impl Browser {
             });
         });
         self.status(&t);
+        if t.needs_mount.take() {
+            self.places.remount(dir);
+        }
     }
     fn status(&self, t: &Tab) {
         self.inspector
@@ -1587,27 +1671,50 @@ impl Browser {
                 ("Reopen Closed Tab", "reopen"),
                 ("Search This Folder", "search"),
                 ("Search Home", "search-home"),
+                ("Split View", "split"),
             ],
         );
+        let tools = gio::Menu::new();
+        section(
+            &tools,
+            &[
+                ("Workspaces…", "workspaces"),
+                ("Save Workspace…", "save-workspace"),
+            ],
+        );
+        if self.showing("search") {
+            section(&tools, &[("Save Search…", "save-search")]);
+        }
+        section(
+            &tools,
+            &[
+                ("Project…", "project"),
+                ("Storage Analysis…", "storage"),
+                ("Cloud Folders…", "cloud"),
+                ("Open in Terminal", "terminal"),
+            ],
+        );
+        menu.append_submenu(Some("Tools"), &tools);
         section(
             &menu,
             &[
                 ("New Folder…", "new-folder"),
                 ("New File…", "new-file"),
                 ("Add Bookmark", "bookmark"),
-                ("Open in Terminal", "terminal"),
+                ("Transfers…", "transfers"),
             ],
         );
+        let edit = gio::Menu::new();
+        section(&edit, &[("Undo", "undo"), ("Redo", "redo")]);
         section(
-            &menu,
+            &edit,
             &[
-                ("Undo", "undo"),
-                ("Redo", "redo"),
                 ("Select All", "select-all"),
                 ("Invert Selection", "invert"),
                 ("Select by Pattern…", "pattern"),
             ],
         );
+        menu.append_submenu(Some("Edit"), &edit);
         section(
             &menu,
             &[
@@ -1804,6 +1911,13 @@ impl Browser {
             if sel.len() == 1
                 && let Some(info) = t.view.info(&sel[0])
             {
+                if info.file_type() == gio::FileType::Regular
+                    && !info.is_symlink()
+                    && sel[0].has_uri_scheme("file")
+                    && crate::ops::browse::supported(&name(&sel[0]))
+                {
+                    section(&menu, &[("Browse Archive…", "browse-archive")]);
+                }
                 if info.boolean("standard::is-symlink") && sel[0].is_native() {
                     section(&menu, &[("Show Link Target", "link-target")]);
                 }
@@ -1874,6 +1988,22 @@ impl Browser {
                     .any(|e| name(&sel[0]).to_lowercase().ends_with(&format!(".{e}")))
             {
                 section(&more, &[("Set as Wallpaper…", "wallpaper")]);
+            }
+            if sel.iter().all(|f| f.has_uri_scheme("file")) {
+                section(&more, &[("Tags…", "tags")]);
+                if !folders.contains(&true) {
+                    section(&more, &[("Send to Device…", "send-device")]);
+                }
+                if folders.len() == 1 {
+                    if folders[0] {
+                        section(
+                            &more,
+                            &[("Project…", "project"), ("Storage Analysis…", "storage")],
+                        );
+                    } else {
+                        section(&more, &[("Previous Versions…", "versions")]);
+                    }
+                }
             }
             let stars = self.places.starred(&self.settings.borrow().stars);
             let starred = sel.iter().all(|f| stars.contains(f.uri().as_str()));
@@ -2058,7 +2188,7 @@ impl Browser {
             t.view.select(&[old]);
         }
     }
-    fn wire_navigation(self: &Rc<Self>, strip: &adw::TabBar) {
+    fn wire_navigation(self: &Rc<Self>) {
         self.history_menu(&self.back, false);
         self.history_menu(&self.forward, true);
         let history = gio::SimpleAction::new(
@@ -2096,6 +2226,8 @@ impl Browser {
             }
         });
         self.window.add_action(&path);
+    }
+    fn wire_strip(self: &Rc<Self>, strip: &adw::TabBar) {
         strip.setup_extra_drop_target(view::drop_actions(), &[gdk::FileList::static_type()]);
         let weak = Rc::downgrade(self);
         strip.connect_extra_drag_drop(move |bar, page, value| {
@@ -2149,17 +2281,21 @@ impl Browser {
                 .unwrap_or_else(|| dir.clone())
         };
         match act {
+            "split" => self.toggle_split(),
+            "switch-pane" => self.switch_pane(),
+            "copy-across" | "move-across" => self.transfer_across(files, act == "move-across"),
+            "compare" => self.compare_panes(),
             "new-tab" | "duplicate-tab" => self.add_tab(dir),
             "new-window" => self.spawn(dir),
-            "close" => self.tabs.close_page(&t.page),
-            "close-other" => self.tabs.close_other_pages(&t.page),
+            "close" => self.tabs().close_page(&t.page),
+            "close-other" => self.tabs().close_other_pages(&t.page),
             "detach" => {
                 if let Some(app) = self.window.application().and_downcast::<adw::Application>() {
                     let other = Self::show(&app, self.settings.clone(), &[]);
-                    self.tabs.transfer_page(&t.page, &other.tabs, 0);
+                    self.tabs().transfer_page(&t.page, other.tabs(), 0);
                 }
             }
-            "pin" => self.tabs.set_page_pinned(&t.page, !t.page.is_pinned()),
+            "pin" => self.tabs().set_page_pinned(&t.page, !t.page.is_pinned()),
             "reopen" => {
                 let last = self.closed.borrow_mut().pop();
                 if let Some(f) = last {
@@ -2171,12 +2307,15 @@ impl Browser {
             "back" | "forward" => self.step(act == "forward", 1),
             "home" => self.go(home()),
             "up" => {
-                if let Some(f) = dir.parent() {
+                if !dir.has_uri_scheme("harbor-tag")
+                    && let Some(f) = dir.parent()
+                {
                     self.go(f)
                 }
             }
             "reload" => self.reload(&t),
             "location" => {
+                self.places.cancel_connection();
                 self.bar.set_visible_child_name("entry");
                 self.entry.set_text(&dir.parse_name());
                 self.entry.grab_focus();
@@ -2302,7 +2441,7 @@ impl Browser {
                 }
             }
             "terminal" => {
-                if let Some(path) = folder().path() {
+                if let Some(path) = local_path(&folder()) {
                     let result = std::process::Command::new("x-terminal-emulator")
                         .current_dir(path)
                         .spawn();
@@ -2315,6 +2454,9 @@ impl Browser {
                 } else {
                     self.notify("Choose a local folder to open a terminal")
                 }
+            }
+            "bookmark" if folder().has_uri_scheme("harbor-tag") => {
+                self.notify("Tags are available in Workspaces.")
             }
             "bookmark" => self.places.bookmark(&folder()),
             "copy-path" => self.window.clipboard().set_text(&if files.is_empty() {
@@ -2371,14 +2513,14 @@ impl Browser {
                 }
             }
             "link-target" => {
-                let Some(path) = first.and_then(|f| f.path()) else {
+                let Some(path) = first.as_ref().and_then(local_path) else {
                     return;
                 };
                 let weak = Rc::downgrade(self);
                 glib::spawn_future_local(async move {
                     let resolved = gio::spawn_blocking(move || std::fs::canonicalize(path)).await;
                     let Some(b) = weak.upgrade() else { return };
-                    if b.tabs.selected_page().as_ref() != Some(&t.page) {
+                    if b.tabs().selected_page().as_ref() != Some(&t.page) {
                         return;
                     }
                     match resolved {
@@ -2407,6 +2549,21 @@ impl Browser {
             }
             "select-all" => t.view.select_all(),
             "invert" => t.view.invert_selection(),
+            "transfers" => self.ops.get().unwrap().show_transfers(self.parent()),
+            "browse-archive" => {
+                if let [file] = files.as_slice() {
+                    self.browse_archive(file)
+                }
+            }
+            "workspaces" => self.workspaces(),
+            "save-workspace" => self.save_workspace(false),
+            "save-search" => self.save_workspace(true),
+            "tags" => self.edit_tags(files),
+            "project" => self.project(folder()),
+            "storage" => self.storage(folder()),
+            "versions" => self.versions(&files),
+            "cloud" => self.cloud(),
+            "send-device" => self.share(files),
             "menu" => self.main_menu.popup(),
             "move-to" | "copy-to" if !files.is_empty() => {
                 let ops = self.ops.get().unwrap().clone();
@@ -2784,6 +2941,13 @@ impl Browser {
                     ("Icons / List", "Ctrl 1 / 2"),
                     ("Zoom", "Ctrl + / − / 0"),
                     ("Show hidden files", "Ctrl H"),
+                    ("Transfers", "Ctrl Shift Y"),
+                    ("Project", "Ctrl Shift P"),
+                    ("Workspaces", "Ctrl Alt W"),
+                    ("Save workspace", "Ctrl Shift S"),
+                    ("Split view", "F3"),
+                    ("Switch pane", "F6"),
+                    ("Compare folders", "Ctrl Shift F3"),
                     ("Toggle sidebar", "F9"),
                     ("Refresh", "F5"),
                 ],
@@ -2806,7 +2970,7 @@ impl Browser {
     }
 }
 fn virtual_dir(f: &gio::File) -> bool {
-    ["recent", "starred", "trash", "network"]
+    ["recent", "starred", "trash", "network", "harbor-tag"]
         .iter()
         .any(|s| f.has_uri_scheme(s))
 }

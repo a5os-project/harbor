@@ -11,11 +11,7 @@ impl Browser {
         new_window: bool,
     ) {
         let normal_open = move |app: &adw::Application, settings: Config, files: &[gio::File]| {
-            if new_window {
-                Self::show(app, settings, files);
-            } else {
-                Self::present(app, settings, files);
-            }
+            Self::open_locations(app, settings, files, new_window);
         };
         // Mixed locations retain the normal multi-tab behavior. A single
         // destination for "Extract Here" only makes sense in one folder.
@@ -51,7 +47,7 @@ impl Browser {
             }
 
             let browser = if !new_window && let Some((b, tab)) = Self::existing(&dir) {
-                b.tabs.set_selected_page(&tab.page);
+                b.select_tab(&tab);
                 b.window.present();
                 b
             } else {
@@ -61,7 +57,7 @@ impl Browser {
         });
     }
 
-    fn archive_dialog(&self, files: Vec<gio::File>, dir: gio::File) {
+    fn archive_dialog(self: &Rc<Self>, files: Vec<gio::File>, dir: gio::File) {
         let title = match files.as_slice() {
             [file] => name(file),
             many => format!("{} archives", many.len()),
@@ -72,6 +68,12 @@ impl Browser {
             .default_response("close")
             .build();
         dialog.add_response("close", "Close");
+        if let [file] = files.as_slice()
+            && file.has_uri_scheme("file")
+            && crate::ops::browse::supported(&name(file))
+        {
+            dialog.add_response("browse", "Browse…");
+        }
         dialog.add_response("choose", "Extract to…");
         dialog.add_response("here", "Extract Here");
         dialog.set_response_appearance("here", adw::ResponseAppearance::Suggested);
@@ -108,7 +110,13 @@ impl Browser {
         let tab = self.active().map(|tab| Rc::downgrade(&tab));
         let ops = self.ops.get().unwrap().clone();
         let parent = self.parent().downgrade();
+        let weak = Rc::downgrade(self);
         dialog.connect_response(None, move |_, response| match response {
+            "browse" => {
+                if let Some(b) = weak.upgrade() {
+                    b.browse_archive(&files[0]);
+                }
+            }
             "here" => ops.run("extract", files.clone(), dir.clone()),
             "choose" => {
                 if let Some(parent) = parent.upgrade() {

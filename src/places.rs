@@ -1,6 +1,8 @@
 pub(crate) mod bookmarks;
 mod devices;
+pub(crate) use devices::remote;
 use devices::{Device, Open};
+mod network;
 mod stars;
 mod tailscale;
 use gtk::{gdk, gio, glib, prelude::*};
@@ -27,7 +29,7 @@ pub(crate) fn folders() -> impl Iterator<Item = (std::path::PathBuf, &'static st
 }
 
 pub(crate) fn bookmark_symbol(dir: &gio::File) -> &'static str {
-    let Some(path) = dir.path() else {
+    let Some(path) = crate::state::local_path(dir) else {
         return "folder-remote-symbolic";
     };
     if path == glib::home_dir() {
@@ -82,7 +84,17 @@ pub(crate) fn place_row(name: &str, image: gtk::Image) -> gtk::Box {
     body
 }
 
+// A recently disconnected GVfs mount can briefly leave a cached D-Bus
+// object path. Treat a missing mount object like an unmounted location.
+pub(crate) fn needs_mount(e: &glib::Error) -> bool {
+    e.matches(gio::IOErrorEnum::NotMounted)
+        || e.matches(gio::DBusError::UnknownObject)
+        || e.matches(gio::DBusError::UnknownMethod)
+}
+
 pub enum Event {
+    Connecting,
+    Mounted(gio::File),
     Open(gio::File),
     Tab(gio::File),
     Window(gio::File),
@@ -180,6 +192,7 @@ struct State {
     stars: Rc<stars::Tracker>,
     tailnet: Rc<tailscale::Network>,
     show_offline: Cell<bool>,
+    network: network::Hub,
 }
 
 impl Drop for State {
@@ -230,6 +243,7 @@ impl Places {
             stars: stars::Tracker::shared(),
             tailnet: tailscale::Network::shared(),
             show_offline: Cell::default(),
+            network: network::Hub::default(),
             targets: RefCell::default(),
             current: RefCell::default(),
             handler: RefCell::default(),
@@ -353,7 +367,9 @@ impl Places {
     }
 
     pub fn set_location(&self, dir: &gio::File) {
+        self.cancel_connection();
         self.0.current.replace(Some(dir.clone()));
+        self.refresh_network();
         self.sync_location();
     }
 
@@ -834,6 +850,7 @@ impl Places {
             self.mounted_button(&body, mount);
         }
         self.add_unmounted_devices(volumes);
+        self.network_devices_changed();
         self.sync_location();
     }
 }

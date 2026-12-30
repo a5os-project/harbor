@@ -1,10 +1,16 @@
 //! Workers overwrite a single snapshot. Large directory walks and per-chunk
 //! callbacks cannot flood the GTK main context or block on a hidden popover.
 use super::*;
-use std::sync::{Arc, Mutex};
+use std::{
+    sync::{Arc, Condvar, Mutex},
+    time::Instant,
+};
 
 #[derive(Default, Clone)]
-pub(super) struct Tracker(Arc<Mutex<Reading>>);
+pub(super) struct Tracker {
+    current: Arc<Mutex<Reading>>,
+    changed: Arc<Condvar>,
+}
 
 #[derive(Default, Clone)]
 struct Reading {
@@ -14,6 +20,14 @@ struct Reading {
     bytes: u64,
     size: u64,
     verifying: bool,
+    started: Option<Instant>,
+    paused: Option<Instant>,
+    queued: bool,
+    limit: u64,
+    next_chunk: Option<Instant>,
+    verify_copies: bool,
+    no_pause: bool,
+    no_recovery: bool,
 }
 
 impl Reading {
@@ -22,8 +36,11 @@ impl Reading {
     }
 
     fn detail(&self) -> String {
+        if self.queued {
+            return "Waiting for a copy slot".into();
+        }
         let amount = glib::format_size(self.bytes);
-        if let Some(fraction) = self.fraction() {
+        let mut detail = if let Some(fraction) = self.fraction() {
             format!(
                 "{amount} of {}   ·   {:.0}%",
                 glib::format_size(self.size),
@@ -33,13 +50,104 @@ impl Reading {
             format!("{amount} processed")
         } else {
             "Working…".into()
+        };
+        // Byte counters are scoped to one file. Avoid misleading estimates
+        // during startup, after completion and while the worker is paused.
+        if self.paused.is_none()
+            && let Some(started) = self.started
+            && let elapsed = started.elapsed().as_secs_f64()
+            && elapsed >= 0.5
+            && self.bytes > 0
+            && self.bytes != self.size
+        {
+            let rate = self.bytes as f64 / elapsed;
+            detail += &format!("   ·   {}/s", glib::format_size(rate.round() as u64));
+            if self.size > self.bytes {
+                let seconds = ((self.size - self.bytes) as f64 / rate).ceil() as u64;
+                let eta = match seconds {
+                    0..60 => format!("{seconds}s"),
+                    60..3600 => format!("{}m {}s", seconds / 60, seconds % 60),
+                    _ => format!("{}h {}m", seconds / 3600, (seconds / 60) % 60),
+                };
+                detail += &format!("   ·   {eta} left");
+            }
         }
+        if self.no_recovery {
+            detail += " · Recovery unavailable";
+        }
+        detail
     }
 }
 
 impl Tracker {
     fn lock(&self) -> std::sync::MutexGuard<'_, Reading> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.current.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    pub(super) fn prepare(&self, name: String) {
+        self.lock().name = name;
+    }
+    pub(super) fn configure(&self, queued: bool, limit: u64, verify: bool) {
+        let mut state = self.lock();
+        state.queued = queued;
+        state.limit = limit;
+        state.verify_copies = verify;
+    }
+    pub(super) fn disable_pause(&self) {
+        let mut current = self.lock();
+        current.no_pause = true;
+        current.limit = 0;
+    }
+    pub(super) fn recovery_unavailable(&self) {
+        self.lock().no_recovery = true;
+    }
+    pub(super) fn has_recovery_error(&self) -> bool {
+        self.lock().no_recovery
+    }
+    pub(super) fn queued(&self) -> bool {
+        self.lock().queued
+    }
+    pub(super) fn start(&self) {
+        self.lock().queued = false;
+    }
+    pub(super) fn verifying_copies(&self) -> bool {
+        self.lock().verify_copies
+    }
+    pub(super) fn completed_before_error(&self) -> usize {
+        self.lock().position.saturating_sub(1)
+    }
+    fn toggle_pause(&self) {
+        let mut current = self.lock();
+        if let Some(paused) = current.paused.take() {
+            if let Some(started) = &mut current.started {
+                // A worker can start the next file just as Pause is clicked.
+                *started += paused.max(*started).elapsed();
+            }
+            self.changed.notify_all();
+        } else {
+            current.paused = Some(Instant::now());
+        }
+    }
+    // Called only by the worker. Cancel must also break a paused transfer,
+    // including when it comes from the detached window's close request.
+    pub(super) fn wait(&self, cancel: &Cancellable) {
+        let mut current = self.lock();
+        while !cancel.is_cancelled() {
+            let interval = Duration::from_millis(100);
+            let delay = if current.paused.is_some() {
+                interval
+            } else if let Some(next) = current.next_chunk
+                && let Some(delay) = next.checked_duration_since(Instant::now())
+            {
+                delay.min(interval)
+            } else {
+                break;
+            };
+            current = self
+                .changed
+                .wait_timeout(current, delay)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
     }
     pub(super) fn item(&self, position: usize, items: usize) {
         let mut current = self.lock();
@@ -56,6 +164,7 @@ impl Tracker {
         current.verifying = verifying;
         current.size = size;
         current.bytes = 0;
+        current.started = Some(Instant::now());
     }
     pub(super) fn set_size(&self, size: u64) {
         self.lock().size = size;
@@ -66,9 +175,24 @@ impl Tracker {
     }
     pub(super) fn report(&self, bytes: i64, total: i64) {
         let mut current = self.lock();
+        let delta = (bytes.max(0) as u64).saturating_sub(current.bytes);
         current.bytes = bytes.max(0) as u64;
         if total > 0 {
             current.size = total as u64;
+        }
+        // Some backends only report at completion (server-side copies and
+        // reflinks). Don't impose a long artificial delay in that case.
+        if current.limit > 0 && delta > 0 {
+            let now = Instant::now();
+            let cost = Duration::from_secs_f64((delta as f64 / current.limit as f64).min(1.));
+            // Account for time already spent in the backend since the
+            // last report. A slow connection needs no extra throttling.
+            let elapsed = current
+                .next_chunk
+                .or(current.started)
+                .map(|at| now.saturating_duration_since(at))
+                .unwrap_or_default();
+            current.next_chunk = Some(now + cost.saturating_sub(elapsed));
         }
     }
 }
@@ -92,7 +216,7 @@ impl<R: Read> Read for Counted<'_, R> {
 fn action_name(action: &str) -> &'static str {
     match action {
         "move" => "Moving",
-        "transfer" | "duplicate" => "Copying",
+        "transfer" | "compare" | "duplicate" => "Copying",
         "compress" => "Compressing",
         "extract" => "Extracting",
         "empty-trash" => "Emptying Trash",
@@ -125,7 +249,21 @@ impl Shelf {
             .max_content_height(420)
             .build();
         let popover = gtk::Popover::new();
-        popover.set_child(Some(&scroll));
+        let body = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        body.append(&scroll);
+        body.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        let transfers = gtk::Button::builder()
+            .label("Show All Transfers")
+            .action_name("win.transfers")
+            .css_classes(["flat"])
+            .build();
+        transfers.connect_clicked(glib::clone!(
+            #[weak]
+            popover,
+            move |_| popover.popdown()
+        ));
+        body.append(&transfers);
+        popover.set_child(Some(&body));
         let button = gtk::MenuButton::builder()
             .visible(false)
             .tooltip_text("File operations")
@@ -177,8 +315,7 @@ impl Shelf {
     }
 }
 
-pub(super) struct Display {
-    shelf: Shelf,
+pub(super) struct Row {
     panel: gtk::Box,
     heading: gtk::Label,
     filename: gtk::Label,
@@ -187,12 +324,11 @@ pub(super) struct Display {
     cancel_button: gtk::Button,
     cancel: Cancellable,
     title: &'static str,
-    detached: Option<gtk::Window>,
-    started: std::time::Instant,
+    pause: Option<gtk::Button>,
 }
 
-impl Display {
-    pub(super) fn new(shelf: &Shelf, action: &str, cancel: &Cancellable) -> Self {
+impl Row {
+    pub(super) fn new(action: &str, cancel: &Cancellable, tracker: &Tracker) -> Self {
         let panel = gtk::Box::new(gtk::Orientation::Vertical, 10);
         panel.set_size_request(295, -1);
         panel.set_margin_top(14);
@@ -216,6 +352,17 @@ impl Display {
             stop.cancel();
         });
         row.append(&heading);
+        let pause = matches!(action, "transfer" | "compare" | "duplicate" | "move").then(|| {
+            let button = gtk::Button::builder()
+                .css_classes(["circular"])
+                .icon_name("media-playback-pause-symbolic")
+                .tooltip_text("Pause transfer")
+                .build();
+            let tracker = tracker.clone();
+            button.connect_clicked(move |_| tracker.toggle_pause());
+            row.append(&button);
+            button
+        });
         row.append(&cancel_button);
         let filename = gtk::Label::builder()
             .xalign(0.)
@@ -225,6 +372,8 @@ impl Display {
         let bar = gtk::ProgressBar::new();
         let detail = gtk::Label::builder()
             .css_classes(["dim-label", "caption"])
+            .wrap(true)
+            .max_width_chars(44)
             .xalign(0.)
             .build();
         panel.append(&row);
@@ -232,7 +381,7 @@ impl Display {
         panel.append(&bar);
         panel.append(&detail);
         Self {
-            shelf: shelf.clone(),
+            pause,
             panel,
             heading,
             filename,
@@ -241,51 +390,39 @@ impl Display {
             cancel_button,
             cancel: cancel.clone(),
             title: action_name(action),
-            detached: None,
-            started: std::time::Instant::now(),
         }
     }
 
-    // A window can disappear while GTK awaits a worker. Keep the job and its
-    // controls available independently, without re-opening a file browser.
-    pub(super) fn parent<'a>(&'a mut self, parent: &'a gtk::Window) -> &'a gtk::Window {
-        if self.detached.is_none() && !parent.is_visible() {
-            self.shelf.remove(&self.panel);
-            let standalone = gtk::Window::builder()
-                .title("Files — File Operation")
-                .resizable(false)
-                .default_width(360)
-                .child(&self.panel)
-                .build();
-            let cancel = self.cancel.clone();
-            standalone.connect_close_request(move |_| {
-                cancel.cancel();
-                glib::Propagation::Stop
-            });
-            standalone.present();
-            self.detached = Some(standalone);
-        }
-        self.detached.as_ref().unwrap_or(parent)
+    pub(super) fn widget(&self) -> &gtk::Box {
+        &self.panel
     }
 
-    pub(super) fn update(
-        &mut self,
-        parent: &gtk::Window,
-        tracker: &Tracker,
-        activity: &jobs::Activity<'_>,
-    ) {
-        self.parent(parent);
-        if self.detached.is_none() && self.started.elapsed() < Duration::from_millis(350) {
-            return;
-        }
+    pub(super) fn update(&self, tracker: &Tracker) -> (String, String, Option<f64>) {
         let current = tracker.lock().clone();
         let cancelled = self.cancel.is_cancelled();
         let fraction = current
             .fraction()
             .map(|f| (current.position.saturating_sub(1) as f64 + f) / current.items.max(1) as f64);
-        activity.progress(if cancelled { None } else { fraction });
+        if let Some(pause) = &self.pause {
+            let paused = current.paused.is_some();
+            let (icon, label) = if paused {
+                ("media-playback-start-symbolic", "Resume transfer")
+            } else {
+                ("media-playback-pause-symbolic", "Pause transfer")
+            };
+            if pause.icon_name().as_deref() != Some(icon) {
+                pause.set_icon_name(icon);
+                pause.set_tooltip_text(Some(label));
+            }
+            pause.set_visible(!current.queued && !current.no_pause);
+            pause.set_sensitive(!cancelled);
+        }
         let title = if cancelled {
             "Cancelling…"
+        } else if current.queued {
+            "Queued"
+        } else if current.paused.is_some() {
+            "Paused · slot held"
         } else if current.verifying {
             "Verifying"
         } else {
@@ -303,27 +440,92 @@ impl Display {
             &current.name
         });
         self.cancel_button.set_sensitive(!cancelled);
-        self.detail.set_text(&current.detail());
+        let detail = current.detail();
+        self.detail.set_text(&detail);
         let label = if let Some(fraction) = current.fraction() {
             self.bar.set_fraction(fraction);
             format!("{:.0}%", fraction * 100.)
         } else {
-            self.bar.pulse();
+            if current.paused.is_none() && !current.queued {
+                self.bar.pulse();
+            }
             "…".into()
         };
+        (
+            label,
+            format!("{heading} {}\n{detail}", current.name),
+            if cancelled { None } else { fraction },
+        )
+    }
+}
+
+pub(super) struct Display {
+    shelf: Shelf,
+    row: Row,
+    detached: Option<gtk::Window>,
+    started: Instant,
+}
+
+impl Display {
+    pub(super) fn new(
+        shelf: &Shelf,
+        action: &str,
+        cancel: &Cancellable,
+        tracker: &Tracker,
+    ) -> Self {
+        Self {
+            shelf: shelf.clone(),
+            row: Row::new(action, cancel, tracker),
+            detached: None,
+            started: Instant::now(),
+        }
+    }
+
+    // A window can disappear while GTK awaits a worker. Keep the job and its
+    // controls available independently, without re-opening a file browser.
+    pub(super) fn parent<'a>(&'a mut self, parent: &'a gtk::Window) -> &'a gtk::Window {
+        if self.detached.is_none() && !parent.is_visible() {
+            self.shelf.remove(&self.row.panel);
+            let standalone = gtk::Window::builder()
+                .title("Files — File Operation")
+                .resizable(false)
+                .default_width(360)
+                .child(&self.row.panel)
+                .build();
+            let cancel = self.row.cancel.clone();
+            standalone.connect_close_request(move |_| {
+                cancel.cancel();
+                glib::Propagation::Stop
+            });
+            standalone.present();
+            self.detached = Some(standalone);
+        }
+        self.detached.as_ref().unwrap_or(parent)
+    }
+
+    pub(super) fn update(
+        &mut self,
+        parent: &gtk::Window,
+        tracker: &Tracker,
+        activity: Option<&jobs::Activity<'_>>,
+    ) {
+        self.parent(parent);
+        if self.detached.is_none() && self.started.elapsed() < Duration::from_millis(350) {
+            return;
+        }
+        let (label, detail, fraction) = self.row.update(tracker);
+        if let Some(active) = activity {
+            active.progress(fraction);
+        }
         if self.detached.is_none() {
-            self.shelf.show(
-                &self.panel,
-                &label,
-                &format!("{heading} {}\n{}", current.name, current.detail()),
-            );
+            self.shelf.show(&self.row.panel, &label, &detail);
         }
     }
 }
 
 impl Drop for Display {
     fn drop(&mut self) {
-        self.shelf.remove(&self.panel);
+        self.shelf.remove(&self.row.panel);
         if let Some(window) = self.detached.take() {
             window.destroy();
         }
@@ -331,7 +533,7 @@ impl Drop for Display {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     #[test]
     fn bytes_are_scoped_to_the_current_file() {
@@ -352,7 +554,22 @@ mod tests {
         assert_eq!(tracker.lock().fraction(), Some(0.5));
     }
 
-    async fn wait_until(test: impl Fn() -> bool) {
+    #[test]
+    fn rate_and_eta_are_scoped_to_the_current_file_and_pause() {
+        let tracker = Tracker::default();
+        tracker.begin(&File::for_path("/tmp/one"), 5000, false);
+        tracker.lock().started = Some(Instant::now() - Duration::from_secs(1));
+        tracker.report(1000, 5000);
+        let detail = tracker.lock().detail();
+        assert!(detail.contains("/s") && detail.contains("left"));
+        tracker.toggle_pause();
+        assert!(!tracker.lock().detail().contains("/s"));
+        tracker.toggle_pause();
+        tracker.begin(&File::for_path("/tmp/two"), 10, false);
+        assert!(!tracker.lock().detail().contains("left"));
+    }
+
+    pub(in crate::ops) async fn wait_until(test: impl Fn() -> bool) {
         let start = std::time::Instant::now();
         while !test() {
             assert!(
@@ -403,7 +620,7 @@ mod tests {
                 .default_width(620)
                 .default_height(500)
                 .build();
-            let ops = Ops::new(&window, |_, _| {});
+            let ops = Ops::new(&window, crate::state::test_config(), |_| {});
             let header = gtk::HeaderBar::new();
             header.pack_end(&ops.progress_button());
             window.set_titlebar(Some(&header));
@@ -457,7 +674,7 @@ mod tests {
             assert!(last.is_mapped() && shelf.button.is_visible());
             assert!(!stop.is_sensitive());
             let second = gtk::Window::new();
-            let next = Ops::new(&second, |_, _| {});
+            let next = Ops::new(&second, crate::state::test_config(), |_| {});
             second.present();
             let overlap = next
                 .execute(

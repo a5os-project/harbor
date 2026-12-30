@@ -168,6 +168,32 @@ fn navigation_keeps_focus_and_honors_reduced_motion() {
 }
 
 #[test]
+#[ignore = "requires a private GVfs session via tests/cut.sh"]
+fn network_discovery_does_not_block_navigation() {
+    assert_eq!(std::env::var("HARBOR_VIEW_FIXTURE").as_deref(), Ok("1"));
+    let mounts = std::path::PathBuf::from(std::env::var_os("GVFS_MOUNTABLE_DIR").unwrap());
+    adw::init().unwrap();
+    let view = View::new();
+    let network = gio::File::for_uri("network:///");
+    view.load(&network, "", false, false, false);
+    wait_for(|| mounts.join("started").exists());
+    assert!(view.is_loading());
+
+    // The backend is waiting for us. A synchronous mount here would deadlock.
+    let local = tempfile::tempdir().unwrap();
+    std::fs::write(local.path().join("local.txt"), "test").unwrap();
+    view.load(&gio::File::for_path(local.path()), "", false, false, false);
+    wait_for(|| !view.is_loading());
+    assert_eq!(view.0.selection.n_items(), 1);
+
+    view.load(&network, "", false, false, false);
+    std::fs::write(mounts.join("resume"), "").unwrap();
+    wait_for(|| !view.is_loading());
+    assert_eq!(view.0.status.title(), "No Locations Found");
+    assert!(view.0.monitor.borrow().is_some());
+}
+
+#[test]
 #[ignore = "requires HARBOR_VIEW_FIXTURE=1 in a private GTK session"]
 fn large_collection() {
     assert_eq!(std::env::var("HARBOR_VIEW_FIXTURE").as_deref(), Ok("1"));

@@ -104,6 +104,37 @@ impl Filters {
         }
     }
 
+    pub(super) fn kind_label(&self, index: u32) -> Option<String> {
+        self.kind
+            .model()?
+            .item(index)?
+            .downcast::<gtk::StringObject>()
+            .ok()
+            .map(|s| s.string().to_string())
+    }
+
+    pub(super) fn restore(&self, tab: &Tab, saved: &SavedTab) {
+        // Registered MIME types can change order between sessions.
+        let kind = self
+            .kind
+            .model()
+            .and_then(|model| {
+                (0..model.n_items()).find(|&i| self.kind_label(i).as_deref() == Some(&saved.kind))
+            })
+            .unwrap_or(0);
+        let date = saved
+            .day
+            .and_then(|(y, m, d)| glib::DateTime::from_local(y, m, d, 12, 0, 0.).ok());
+        let age = if saved.age < EXACT || (saved.age == EXACT && date.is_some()) {
+            saved.age
+        } else {
+            0
+        };
+        tab.day.replace(date);
+        tab.date.set(saved.date.min(2));
+        tab.filters.set((kind, age));
+    }
+
     pub fn sync(&self, t: &Tab) {
         let (kind, age) = t.filters.get();
         self.kind.set_selected(kind);
@@ -169,7 +200,7 @@ impl Filters {
     }
 }
 impl Browser {
-    fn apply_filters(&self) {
+    pub(super) fn apply_filters(&self) {
         if !self.showing("search") {
             return;
         }

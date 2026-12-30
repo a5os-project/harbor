@@ -26,6 +26,8 @@ const FIRST_BATCH: i32 = 64;
 const UPDATE_INTERVAL: Duration = Duration::from_millis(140);
 
 pub enum Event {
+    Listed(gio::File),
+    NeedsMount(gio::File),
     Moved(gio::File, gio::File),
     Open(gio::File),
     OpenSelection,
@@ -815,6 +817,10 @@ impl View {
         this
     }
 
+    pub(crate) fn vertical_scroll(&self) -> gtk::Adjustment {
+        self.0.scroll.vadjustment()
+    }
+
     pub fn widget(&self) -> gtk::Widget {
         self.0.root.clone().upcast()
     }
@@ -894,6 +900,25 @@ impl View {
         let row = self.0.selection.item(self.position(file)?)?;
         Some(entry(&row).info.clone())
     }
+    // Only the root store, never expanded children or files hidden by the user.
+    pub fn listing(&self, limit: u32) -> (Vec<(String, bool)>, bool) {
+        let source = &self.0.source;
+        let count = source.n_items();
+        let rows = (0..count.min(limit))
+            .filter_map(|i| {
+                let item = source.item(i)?;
+                let row = entry(&item);
+                if row.info.boolean("standard::is-hidden")
+                    || row.info.boolean("standard::is-backup")
+                {
+                    return None;
+                }
+                Some((row.name.chars().take(256).collect(), row.folder))
+            })
+            .collect();
+        (rows, count > limit)
+    }
+
     pub fn is_loading(&self) -> bool {
         self.0.spinner.is_spinning()
     }
@@ -1850,7 +1875,7 @@ impl View {
         store.extend_from_slice(&incoming);
     }
 
-    fn queue_refresh(&self) {
+    pub(crate) fn queue_refresh(&self) {
         // A busy folder can keep changing faster than it can be read. Let
         // this scan finish, then reconcile any number of changes in one pass.
         if self.is_loading() {
@@ -1931,10 +1956,10 @@ impl View {
         self.changed();
     }
 
-    pub fn load_files(&self, files: Vec<gio::File>, query: &str, contents: bool) {
+    pub fn load_files(&self, dir: &gio::File, files: Vec<gio::File>, query: &str, contents: bool) {
         let query = query.to_lowercase();
         self.0.query.replace(query.clone());
-        self.start(None, false);
+        self.start(Some(dir.clone()), false);
         let weak = Rc::downgrade(&self.0);
         let task = glib::spawn_future_local(async move {
             let mut rows = Vec::new();
@@ -1969,6 +1994,24 @@ impl View {
         );
     }
 
+    fn watch(&self, dir: &gio::File) {
+        if let Ok(monitor) =
+            dir.monitor_directory(gio::FileMonitorFlags::WATCH_MOVES, gio::Cancellable::NONE)
+        {
+            let weak = Rc::downgrade(&self.0);
+            monitor.connect_changed(move |_, old, new, event| {
+                let Some(inner) = weak.upgrade() else { return };
+                if event == gio::FileMonitorEvent::Renamed
+                    && let Some(new) = new
+                {
+                    Self(inner.clone()).emit(Event::Moved(old.clone(), new.clone()));
+                }
+                Self(inner).queue_refresh();
+            });
+            self.0.monitor.replace(Some(monitor));
+        }
+    }
+
     fn read(
         &self,
         dir: gio::File,
@@ -1983,21 +2026,9 @@ impl View {
         self.0.query.replace(query.clone());
         self.start(Some(dir.clone()), refresh);
         let search = filtered || !query.is_empty();
-        if !search
-            && let Ok(monitor) =
-                dir.monitor_directory(gio::FileMonitorFlags::WATCH_MOVES, gio::Cancellable::NONE)
-        {
-            let weak = Rc::downgrade(&self.0);
-            monitor.connect_changed(move |_, old, new, event| {
-                let Some(inner) = weak.upgrade() else { return };
-                if event == gio::FileMonitorEvent::Renamed
-                    && let Some(new) = new
-                {
-                    Self(inner.clone()).emit(Event::Moved(old.clone(), new.clone()));
-                }
-                Self(inner).queue_refresh();
-            });
-            self.0.monitor.replace(Some(monitor));
+        let defer_watch = !dir.is_native();
+        if !search && !defer_watch {
+            self.watch(&dir);
         }
         let weak = Rc::downgrade(&self.0);
         let task = glib::spawn_future_local(async move {
@@ -2032,6 +2063,13 @@ impl View {
                     }
                     Err(_) => continue,
                 };
+                // A monitor can mount a GVfs location synchronously, including
+                // discovery at network:///. Subscribe only when the cancellable
+                // asynchronous enumeration has mounted the location.
+                if defer_watch && !search && !crate::places::remote(&dir) {
+                    let Some(inner) = weak.upgrade() else { return };
+                    Self(inner).watch(&dir);
+                }
                 loop {
                     let chunk = match iter.next_files_future(count, PRIORITY).await {
                         Ok(items) if items.is_empty() => break,
@@ -2096,7 +2134,15 @@ impl View {
                 } else if !batch.is_empty() {
                     view.append_entries(&batch);
                 }
+                let mount = error.as_ref().is_some_and(crate::places::needs_mount)
+                    && crate::places::remote(&dir);
+                if !search && error.is_none() && !dir.is_native() {
+                    view.emit(Event::Listed(dir.clone()));
+                }
                 view.finish(error, search);
+                if mount {
+                    view.emit(Event::NeedsMount(dir));
+                }
             }
         });
         self.0.task.replace(Some(task));

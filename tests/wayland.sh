@@ -7,6 +7,12 @@ trap 'rm -rf -- "$root"' EXIT
 export binary root
 export HOME=$root/home XDG_RUNTIME_DIR=$root/run XDG_CONFIG_HOME=$root/config XDG_DATA_HOME=$root/data XDG_CACHE_HOME=$root/cache XDG_STATE_HOME=$root/state
 export HARBOR_DISABLE_TAILSCALE=1 GDK_BACKEND=wayland GSK_RENDERER=cairo WAYLAND_DISPLAY=wayland-harbor GTK_A11Y=atspi GSETTINGS_BACKEND=memory XDG_SESSION_TYPE=wayland LIBGL_ALWAYS_SOFTWARE=1
+# A5OS greeter overlays expect a login session and cannot run in this
+# isolated compositor. Limit GVfs discovery to the local network container.
+unset G_RESOURCE_OVERLAYS
+export GVFS_MOUNTABLE_DIR="$root/mounts"
+mkdir "$GVFS_MOUNTABLE_DIR"
+cp /usr/share/gvfs/mounts/network.mount "$GVFS_MOUNTABLE_DIR/"
 unset DISPLAY SESSION_MANAGER DBUS_SESSION_BUS_ADDRESS AT_SPI_BUS_ADDRESS XAUTHORITY GNOME_DESKTOP_SESSION_ID
 mkdir -p "$HOME"/{Documents,downloads/Charts/Empty} "$root"/{run,config,data,cache,state}
 chmod 700 "$root/run"
@@ -186,6 +192,39 @@ try:
     wait_for('Empty — Files')
     press('x')
     wait_for('0 results in Empty')
+    press(esc)
+    def browse_row(node):
+        if not node:
+            return None
+        if node.get_name() == 'Browse Network' and node.get_role() == Atspi.Role.LABEL:
+            return node.get_parent().get_parent()
+        for i in range(node.get_child_count()):
+            found = browse_row(node.get_child_at_index(i))
+            if found:
+                return found
+        return None
+    row = browse_row(wait_for('Browse Network'))
+    assert row and row.get_role() == Atspi.Role.LIST_ITEM
+    # GtkListBoxRow exposes no AT-SPI activation action. Use the private
+    # compositor's pointer on our centered window and virtual monitor.
+    box = row.get_extents(Atspi.CoordType.WINDOW)
+    frame = row
+    while frame.get_role() != Atspi.Role.FRAME:
+        frame = frame.get_parent()
+    win = frame.get_extents(Atspi.CoordType.WINDOW)
+    x = (1280 - win.width) / 2 + box.x + box.width / 2
+    y = (800 - win.height) / 2 + 16 + box.y + box.height / 2
+    for dx, dy in [(2000, -2000), (x - 1280, y)]:
+        command('NotifyPointerMotionRelative', GLib.Variant('(dd)', (dx, dy)))
+        time.sleep(.2)
+    for _ in range(6):
+        for down in (True, False):
+            command('NotifyPointerButton', GLib.Variant('(ib)', (272, down)))
+            time.sleep(.1)
+        wait_for('Network — Files', 'Add Server…')
+        press(alt, 0xff50)  # Home
+        wait_for('Home — Files')
+    print('Repeated network navigation passed')
     print('Wayland accessibility, properties, rename, undo, preview, Open With, folder search, editing and copy passed')
 finally:
     command('Stop')

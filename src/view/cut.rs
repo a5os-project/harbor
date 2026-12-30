@@ -138,7 +138,12 @@ mod tests {
         let open = |list| {
             let view = View::new();
             view.set_layout(list, 80, "name", false, true);
-            view.load_files(vec![file.clone(), other.clone()], "", false);
+            view.load_files(
+                &gio::File::for_uri("starred:///"),
+                vec![file.clone(), other.clone()],
+                "",
+                false,
+            );
             let window = gtk::Window::builder()
                 .child(&view.widget())
                 .default_width(620)
@@ -161,7 +166,7 @@ mod tests {
         };
         check(&grid, false);
         check(&list, false);
-        let ops = Ops::new(&window, |_, _| {});
+        let ops = Ops::new(&window, crate::state::test_config(), |_| {});
         ops.run("cut", vec![file.clone()], dir.clone());
         check(&grid, true);
         check(&list, true);
@@ -174,7 +179,7 @@ mod tests {
         check(&grid, false);
         ops.run("cut", vec![file.clone()], dir.clone());
         check(&grid, true);
-        Ops::new(&second, |_, _| {}).run("paste", vec![], target.clone());
+        Ops::new(&second, crate::state::test_config(), |_| {}).run("paste", vec![], target.clone());
         wait_for(|| target.child("a.txt").path().unwrap().exists());
         check(&grid, false);
         check(&list, false);

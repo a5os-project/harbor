@@ -1,6 +1,7 @@
 //! Narrow Linux binding to Debian's libarchive runtime. Only allowlisted
 //! readers are enabled. The library never creates filesystem entries, runs
 //! a command, or chooses a destination. Rust owns every file descriptor.
+pub(crate) mod browse;
 use super::*;
 use std::{
     ffi::{CStr, c_char, c_int, c_uint, c_void},
@@ -59,6 +60,10 @@ const EOF: c_int = 1;
 unsafe extern "C" {
     fn archive_error_string(a: Handle) -> *const c_char;
     fn archive_read_new() -> Handle;
+    fn archive_read_support_format_zip(a: Handle) -> c_int;
+    fn archive_read_support_format_7zip(a: Handle) -> c_int;
+    fn archive_read_support_format_rar(a: Handle) -> c_int;
+    fn archive_read_support_format_rar5(a: Handle) -> c_int;
     fn archive_read_support_format_cab(a: Handle) -> c_int;
     fn archive_read_support_format_cpio(a: Handle) -> c_int;
     fn archive_read_support_format_ar(a: Handle) -> c_int;
@@ -77,6 +82,17 @@ unsafe extern "C" {
     fn archive_read_support_filter_compress(a: Handle) -> c_int;
     fn archive_filter_code(a: Handle, index: c_int) -> c_int;
     fn archive_read_open_fd(a: Handle, fd: c_int, size: usize) -> c_int;
+    fn archive_read_set_seek_callback(
+        a: Handle,
+        seek: unsafe extern "C" fn(Handle, Handle, i64, c_int) -> i64,
+    ) -> c_int;
+    fn archive_read_open(
+        a: Handle,
+        data: Handle,
+        open: Option<unsafe extern "C" fn(Handle, Handle) -> c_int>,
+        read: unsafe extern "C" fn(Handle, Handle, *mut *const c_void) -> isize,
+        close: Option<unsafe extern "C" fn(Handle, Handle) -> c_int>,
+    ) -> c_int;
     fn archive_read_next_header(a: Handle, entry: *mut Handle) -> c_int;
     fn archive_read_data(a: Handle, data: *mut c_void, len: usize) -> isize;
     fn archive_read_free(a: Handle) -> c_int;
@@ -90,6 +106,8 @@ unsafe extern "C" {
 
 struct Archive {
     handle: NonNull<c_void>,
+    // The address passed to libarchive stays stable until archive_read_free.
+    source: Option<Box<browse::Input>>,
 }
 impl Drop for Archive {
     fn drop(&mut self) {
@@ -139,13 +157,30 @@ pub(super) fn raw(suffix: &str) -> bool {
 }
 
 fn reader(input: &fs::File, suffix: &str) -> Result<Reader> {
+    open_reader(input, suffix, None)
+}
+
+fn open_reader(
+    input: &fs::File,
+    suffix: &str,
+    source: Option<Box<browse::Input>>,
+) -> Result<Reader> {
     // SAFETY: the new handle is owned immediately, all functions below are
     // reader configuration calls. The caller retains the fd until reader drop.
     unsafe {
         let handle = NonNull::new(archive_read_new()).context("Cannot allocate archive reader")?;
-        let reader = Archive { handle };
+        let mut reader = Archive { handle, source };
         let a = handle.as_ptr();
         let kind = match suffix {
+            ".zip" | ".zipx" => archive_read_support_format_zip(a),
+            ".7z" => archive_read_support_format_7zip(a),
+            ".rar" => {
+                reader.check(archive_read_support_format_rar(a))?;
+                archive_read_support_format_rar5(a)
+            }
+            ".tar" | ".tgz" | ".txz" | ".tbz" | ".tbz2" | ".tzst" => {
+                archive_read_support_format_tar(a)
+            }
             ".ar" | ".deb" => archive_read_support_format_ar(a),
             ".cab" => archive_read_support_format_cab(a),
             ".iso" => archive_read_support_format_iso9660(a),
@@ -158,18 +193,24 @@ fn reader(input: &fs::File, suffix: &str) -> Result<Reader> {
         };
         reader.check(kind)?;
         let filter = match suffix.rsplit('.').next() {
-            Some("gz") => archive_read_support_filter_gzip(a),
-            Some("bz2") => archive_read_support_filter_bzip2(a),
-            Some("xz") => archive_read_support_filter_xz(a),
+            Some("gz" | "tgz") => archive_read_support_filter_gzip(a),
+            Some("bz2" | "tbz" | "tbz2") => archive_read_support_filter_bzip2(a),
+            Some("xz" | "txz") => archive_read_support_filter_xz(a),
             Some("lz") => archive_read_support_filter_lzip(a),
             Some("lz4") => archive_read_support_filter_lz4(a),
             Some("lzma") => archive_read_support_filter_lzma(a),
-            Some("zst") => archive_read_support_filter_zstd(a),
+            Some("zst" | "tzst") => archive_read_support_filter_zstd(a),
             Some("z") => archive_read_support_filter_compress(a),
             _ => 0,
         };
         reader.check(filter)?;
-        reader.check(archive_read_open_fd(a, input.as_raw_fd(), 128 * 1024))?;
+        if let Some(source) = reader.source.as_deref_mut() {
+            let client = std::ptr::from_mut(source).cast();
+            reader.check(archive_read_set_seek_callback(a, browse::seek_input))?;
+            reader.check(archive_read_open(a, client, None, browse::read_input, None))?;
+        } else {
+            reader.check(archive_read_open_fd(a, input.as_raw_fd(), 128 * 1024))?;
+        }
         if raw(suffix) {
             ensure!(
                 archive_filter_code(a, 0) > 0,
@@ -180,8 +221,26 @@ fn reader(input: &fs::File, suffix: &str) -> Result<Reader> {
     }
 }
 
+struct Header {
+    path: std::path::PathBuf,
+    folder: bool,
+    unsupported: bool,
+    size: u64,
+}
+
 impl Reader {
     fn next_header(&mut self) -> Result<Option<(std::path::PathBuf, bool, u64)>> {
+        let Some(header) = self.header()? else {
+            return Ok(None);
+        };
+        ensure!(
+            !header.unsupported,
+            "Archive contains a link or special file."
+        );
+        Ok(Some((header.path, header.folder, header.size)))
+    }
+
+    fn header(&mut self) -> Result<Option<Header>> {
         // SAFETY: libarchive owns the returned entry until next_header. Copy
         // the name now and never retain the pointer past this method.
         unsafe {
@@ -197,21 +256,19 @@ impl Reader {
                 "Encrypted members of this archive format are unsupported."
             );
             let kind = archive_entry_filetype(entry);
-            ensure!(
-                matches!(kind, REGULAR | DIRECTORY)
-                    && archive_entry_hardlink(entry).is_null()
-                    && archive_entry_symlink(entry).is_null(),
-                "Archive contains a link or special file."
-            );
+            let unsupported = !matches!(kind, REGULAR | DIRECTORY)
+                || !archive_entry_hardlink(entry).is_null()
+                || !archive_entry_symlink(entry).is_null();
             let path = archive_entry_pathname_utf8(entry);
             ensure!(!path.is_null(), "Archive contains an unreadable file name.");
             let path = CStr::from_ptr(path).to_str()?;
             ensure!(!path.is_empty(), "Archive contains an empty file name.");
-            Ok(Some((
-                path.into(),
-                kind == DIRECTORY,
-                archive_entry_size(entry).max(0) as u64,
-            )))
+            Ok(Some(Header {
+                path: path.into(),
+                folder: kind == DIRECTORY && !unsupported,
+                unsupported,
+                size: archive_entry_size(entry).max(0) as u64,
+            }))
         }
     }
 }

@@ -25,6 +25,13 @@ Launch **Files** from the app grid or run `harbor ~/Documents`. An open tab for 
 | Edit location and complete a path | Ctrl+L, then Tab |
 | New tab or window | Ctrl+T or Ctrl+N |
 | Close or reopen tab | Ctrl+W or Ctrl+Shift+T |
+| Split or merge panes | F3 |
+| Switch pane | F6 |
+| Compare folders | Ctrl+Shift+F3 |
+| Transfers | Ctrl+Shift+Y |
+| Save workspace | Ctrl+Shift+S |
+| Workspaces, saved searches and tags | Ctrl+Alt+W |
+| Project | Ctrl+Shift+P |
 | Parent, back or forward | Alt+Up, Alt+Left or Alt+Right |
 | Search this folder | Start typing or press Ctrl+F |
 | Search Home in a new tab | Ctrl+Shift+F |
@@ -52,9 +59,35 @@ An [empty folder](docs/empty-folder.png) and [empty Trash](docs/empty-trash.png)
 
 Use `harbor --select PATH...` to reveal items grouped by parent folder, `harbor --new-window PATH` for another window, and `harbor --quit` to close browser windows. The `--file-manager` option requests the freedesktop FileManager1 name when available. Adding `--no-default-window` starts the service without opening Home. Together these flags keep the desktop interface available between windows until you quit Files.
 
+## Work with two folders
+
+Press **F3** to open the selected folder in a second pane. With no folder selected, the new pane opens at the current location. Each pane has its own tabs, selection and navigation history. Click a pane or press **F6** to switch. Use the arrow above a pane to copy its selection across, or open its menu for **Move to Other Pane** and **Link Scrolling**. Press **F3** again to merge the tabs.
+
+**Compare Folders** starts with the active pane as the source. It includes hidden items and checks names, sizes and modification times. For equal-size files, timestamps with limited precision or from remote folders can differ by up to two seconds and still match. Choose **Verify file contents** for a byte-level comparison using BLAKE3. This also reads matching files, which can take time on a remote share. Review the differences and select missing items to copy. You can reverse the direction. Existing items stay in place. Unreadable subfolders appear as unavailable. One **Copy Missing** selection runs as a single transfer and shares an Undo entry where supported. The comparison stops after 50,000 entries or 96 levels of matching folders.
+
+## Transfers
+
+Press **Ctrl+Shift+Y** to see current operations and the last 32 results across windows. Pause and resume local copies and downloads, or cancel individual transfers. A paused copy retains its slot and file reservations. Resume or cancel it before starting Undo, Redo, Restore or Empty Trash. Speed and remaining time describe the current file when the backend reports progress. **Retry** starts at the first unfinished top-level item of a failed or cancelled copy. It asks again about conflicts.
+
+Use **Start Next** to move a waiting copy to the front of the queue. Open **Copy settings** in Transfers to limit parallel copies, set an approximate speed limit for local copies and downloads, or compare the contents of local copies before publishing them. These options apply for this session. Uploads and server-side transfers use the backend’s own speed. Verification compares file contents and does not check the physical storage medium.
+
+**Recover local copies** stays enabled until you turn it off. Files keeps private requests for ordinary local copies under `$XDG_STATE_HOME/harbor/transfers`. After an interruption, open Transfers to review or forget them. If a partial copy remains in the destination, you can open its hidden staging folder to inspect the data. Forgetting the request leaves partial files in place. Recovery skips changed top-level items and existing outputs. It never automatically retries an operation or replays a move. Run Compare Folders again to retry a comparison.
+
+## Workspaces and A5OS tools
+
+- **Tools → Save Workspace** remembers this window’s panes, tabs, pinned tabs, active locations and searches. Restore a named workspace in a new window from **Tools → Workspaces**. Restoring a workspace opens its remote folders. Select a disconnected tab to sign in if prompted.
+- **Save Search** remembers the folder, search terms and filters. Choose a saved search in **Workspaces** to run it again. For a hand-picked collection, select local items, choose **More Actions → Tags** and pick one or more colors. Tagged items appear in **Workspaces**. Searches, tags and layouts are stored in the user's private Files settings.
+- **Tools → Project** shows the Git branch and local changes on demand. Open the project in a terminal, reveal a changed file or open its README with A5OS Editor when installed. This read-only status check ignores system and user Git configuration. Files declines to run status when the repository configures external clean or process filters.
+- **Tools → Storage Analysis** shows logical sizes by type, large files and folders, and empty folders. It includes hidden files and skips symlinks and other mounts. **Find Duplicates** reads same-size candidates on request, up to 32 GiB. Nothing is deleted. **Disks** opens A5OS Disks for drive details.
+- **Tools → Cloud Folders** shows folders and sync status from running clients that implement the freedesktop CloudProviders interface. Reopen the view to refresh status.
+- **More Actions → Previous Versions** looks for a selected local file in readable Snapper and ZFS snapshots and for an editor backup ending in `~`. Choose a version and a destination to copy it. Files checks up to 512 snapshots per location and displays up to 100 versions.
+- **More Actions → Send to Device** offers Bluetooth Transfer when installed, Bluetooth pairing through A5OS Settings, and confirmed Taildrop sends to compatible online Tailscale devices.
+
 ## Open a downloaded archive
 
 Open a ZIP, 7z, RAR or TAR from another app, or run `harbor ~/Downloads/Project.zip`. Files opens the containing folder and offers **Extract Here**, **Extract to…** and **Close**. The preview shows up to five entries when available. It skips remote content and encrypted headers. Opening or dismissing the dialog extracts nothing. Password and conflict prompts appear only after you choose to extract.
+
+Choose **Browse…** or right-click a supported local archive and choose **Browse Archive…**. Open a folder, search by name, preview up to 256 KiB of text or extract a single file to a local folder. Individual extraction saves a private copy without replacing existing files and supports Undo. Links and special files are listed but cannot be opened or saved. **Test** reads regular files and reports skipped links. Browsing supports ordinary unencrypted ZIP, 7z, RAR and common TAR variants, up to 50,000 entries and 8 GiB of data. Use the full extraction workflow for password-protected or multipart archives.
 
 Several archives in one folder share a single prompt. Mixed files and folders retain the usual tab behavior. **Show in Folder** and `harbor --select` always reveal the selection without an extraction prompt. The **Extract archives when opened** preference applies to opening items inside Files.
 
@@ -90,7 +123,9 @@ Folder size includes nested files on the same filesystem. Hover over the size fo
 
 ## Machines and drives
 
-Select **Browse Network** in the sidebar to discover servers and shared folders. To enter an address, open the [three-dot menu beside Browse Network](docs/network.png) and choose **Connect to Server…**. Right-clicking the row or pressing Shift+F10 also opens the menu.
+Select **Browse Network** to discover servers and shared folders. Discovery runs asynchronously so you can leave the view while it loads. Choose **Connect to Server…** for a one-time connection, or **Add Server…** to save a name, icon and address. The [sidebar menu](docs/network.png) also opens the connection dialog. **Network Settings** opens the corresponding A5OS Settings panel when available.
+
+Files shows connection progress and lets you cancel or retry. A lost connection can trigger one automatic retry while connecting. Authentication stays with GVfs. Saved addresses exclude passwords and query parameters. If you enable **Keep a listing for offline viewing**, Files stores up to 100 visible names from the last successful listing in `$XDG_CONFIG_HOME/harbor/servers.json`. File contents stay on the server. Edit the server to disable the listing or forget the profile.
 
 If the local Tailscale client is connected, its machines appear below **Browse Network**. Online machines have green dots. Expand **Offline** to see the rest. The screenshot uses fictional names. Select a machine to open its filesystem over SFTP or middle-click to open a tab. Right-click or press Shift+F10 for SMB, **Connect As…** or **Copy IP Address**.
 
@@ -163,19 +198,19 @@ tests/jobs.sh
 for mode in basic groups filters content archive folder-view remote remote-auth remote-archive hover preview; do
     tests/desktop.sh target/release/harbor "$mode"
 done
-for test in defaults integration bus-loss portal portal-wayland drops wayland wayland-drop inspector properties layout tailscale tailscale-sftp extensions extension-ui archive-open archive-password gnome-stars; do
+for test in defaults integration network split tools bus-loss portal portal-wayland drops wayland wayland-drop inspector properties layout tailscale tailscale-sftp extensions extension-ui archive-open archive-password gnome-stars; do
     tests/"$test".sh target/release/harbor
 done
 (cd .. && ./a5os build && bash tests/harbor-default.sh)
 ```
 
-The Trash, GVfs, clipboard, sidebar and jobs commands exercise the opt-in Rust tests. They cover reduced motion, large collections, bounded thumbnail decoding, first paint and live bookmark changes.
+The Trash, GVfs, clipboard, sidebar and jobs commands exercise the opt-in Rust tests. They cover reduced motion, large collections, bounded thumbnail decoding, network navigation during delayed mounts, queued transfers, first paint and live bookmark changes.
 
 Run `tests/startup.sh target/release/harbor` to measure a fresh profile and five warm launches. Use `WARM_RUNS` to change the sample count. The test records window mapping, the first frame matching the settled filename column, reopening with FileManager1 running, keyboard selection and copy latency, proportional memory and idle CPU. It uses seven local entries, private Xvfb, Cairo at 1× and a GTK 3 Python observer. It excludes drive discovery through GVfs and leaves the system disk cache intact.
 
 Run `tests/cut.sh --release` for five timings with 8,000 empty ZIP files. The collection test measures list loading, the extraction eligibility check for 500 selected rows, one preview selection step and a filename search. It excludes window rendering, preview decoding and extraction.
 
-Desktop tests create temporary homes and private D-Bus sessions. The X11 suite requires Xvfb, xauth, Openbox, xdotool, xprop, xmessage, PyGObject, Python Cairo, Poppler and ImageMagick. Extension fixtures require a C compiler, binutils and GIO development files. The sidebar test uses a stub Tailscale CLI and local VFS. The SFTP test runs an isolated loopback server and requires rootless Podman, OpenSSH client, GVfs backends and `python3-asyncssh`. The UI tests also require AT-SPI. For screenshots set `HARBOR_SCREENSHOTS` to an absolute output directory. Network tests use a disposable loopback WebDAV server. The Wayland tests run headless GNOME Shell with private Mutter input and AT-SPI. The defaults tests expect the surrounding A5OS project.
+Desktop tests create temporary homes and private D-Bus sessions. The X11 suite requires Xvfb, xauth, Openbox, xdotool, xprop, xmessage, PyGObject, Python Cairo, Poppler and ImageMagick. Extension fixtures require a C compiler, binutils and GIO development files. The sidebar test uses a stub Tailscale CLI and local VFS. The SFTP test runs an isolated loopback server and requires rootless Podman, OpenSSH client, GVfs backends and `python3-asyncssh`. The UI tests also require AT-SPI. For screenshots set `HARBOR_SCREENSHOTS` to an absolute output directory. Network tests use a disposable loopback WebDAV server. The tools test uses Git, a private CloudProviders service and stand-ins for A5OS apps and Taildrop. The Wayland tests run headless GNOME Shell with private Mutter input and AT-SPI. The defaults tests expect the surrounding A5OS project.
 
 ## GNOME Files 51 compatibility
 

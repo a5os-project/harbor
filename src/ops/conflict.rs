@@ -188,9 +188,7 @@ impl Job {
         let staging = if direct {
             None
         } else {
-            let dir = tempfile::Builder::new()
-                .prefix(".harbor-")
-                .tempdir_in(target.parent().context("No destination directory")?)?;
+            let dir = self.stage(target.parent().context("No destination directory")?)?;
             let incoming = File::for_path(dir.path().join("incoming"));
             self.copy_tree_into(src, &incoming)?;
             ensure!(
@@ -218,6 +216,7 @@ impl Job {
                     .is_ok()
             {
                 self.moves.truncate(start);
+                self.changes.removed.pop();
                 return Err(error);
             }
             return Err(error.context("The previous file was moved to Trash."));

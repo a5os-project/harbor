@@ -12,10 +12,10 @@ use std::{
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Peer {
-    name: String,
+    pub(super) name: String,
     ip: IpAddr,
-    online: bool,
-    symbol: &'static str,
+    pub(super) online: bool,
+    pub(super) symbol: &'static str,
 }
 
 fn addresses(node: &Value) -> impl Iterator<Item = IpAddr> + '_ {
@@ -118,7 +118,7 @@ thread_local! {
 #[derive(Default)]
 pub(super) struct Network {
     windows: RefCell<Vec<Weak<State>>>,
-    peers: RefCell<Vec<Peer>>,
+    pub(super) peers: RefCell<Vec<Peer>>,
     running: RefCell<Option<gio::Subprocess>>,
 }
 
@@ -208,7 +208,19 @@ fn chevron(expanded: bool) -> &'static str {
 }
 
 impl Places {
+    pub(crate) fn online_peers(&self) -> Vec<(String, IpAddr)> {
+        self.0
+            .tailnet
+            .peers
+            .borrow()
+            .iter()
+            .filter(|p| p.online)
+            .map(|p| (p.name.clone(), p.ip))
+            .collect()
+    }
+
     pub(super) fn refresh_peers(&self) {
+        self.network_devices_changed();
         self.clear(Section::Peers);
         let network = self.0.tailnet.peers.borrow();
         if network.is_empty() {
