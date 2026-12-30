@@ -1,8 +1,18 @@
-# Files
+<h1 align="center">
+  <img src="https://raw.githubusercontent.com/a5os-project/.github/main/profile/assets/banners/harbor.webp" width="100%" alt="Files">
+</h1>
+
+<p align="center">
+  <a href="#open-files-and-folders">Open files</a> ·
+  <a href="#open-a-downloaded-archive">Archives</a> ·
+  <a href="#preview-a-selection">Preview</a> ·
+  <a href="#everyday-workflows">Workflows</a> ·
+  <a href="#build-and-installation">Build</a>
+</p>
 
 Files is the default file manager for A5OS. It is an independent Rust application built on GTK 4, libadwaita and GIO. It contains no Nautilus source code and runs without linking to Nautilus. Desktop services, toolkits, system artwork and Rust dependencies retain their own licenses.
 
-![Files in the Pictures folder](docs/list.png)
+![Files showing the Pictures folder with the preview pane open](https://raw.githubusercontent.com/a5os-project/a5os/main/artwork/previews/files.png)
 
 The launcher, dock, windows and search results use **Files**. The project keeps the command `harbor`, desktop ID `io.github.andershfranzen.Harbor`, package `a5os-harbor` and existing configuration paths so upgrades preserve settings, bookmarks and desktop associations.
 
@@ -186,3 +196,7 @@ The tests cover the workflows below. Complete feature parity has not been establ
 ![Batch rename preview](docs/rename.png)
 
 ![Expanded folder in list view](docs/tree.png)
+
+---
+
+Part of [A5OS](https://github.com/a5os-project/a5os), a keyboard-first GNOME desktop on Debian 14. [Report a bug](https://github.com/a5os-project/a5os/issues/new/choose) or read [how to contribute](https://github.com/a5os-project/.github/blob/main/CONTRIBUTING.md).
